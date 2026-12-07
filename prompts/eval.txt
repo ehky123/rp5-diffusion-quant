@@ -1,0 +1,25 @@
+# 평가용 프롬프트 (calibration 에 쓰지 말 것). FID 를 제대로 재려면 COCO 캡션 등으로 수백~수천 개가 필요.
+a photo of an astronaut riding a horse on mars
+a corgi wearing sunglasses on a beach
+a bowl of fruit on a wooden table, still life painting
+a portrait photo of a woman with curly red hair, soft light
+a cat sleeping on a windowsill in the afternoon sun
+a mountain landscape with a river and autumn trees
+a busy tokyo street crossing at night in the rain
+a slice of pizza with melted cheese, close-up
+a small sailboat on a calm lake at sunset
+a robot reading a newspaper in a cafe
+a field of sunflowers under a blue sky
+an old library with wooden ladders and dusty books
+a dragon flying over a volcano, fantasy art
+a bowl of sushi on a black plate
+a red fox in a snowy forest
+a modern kitchen with white cabinets and a marble island
+a pencil sketch of an owl perched on a branch
+a hamburger and fries on a tray
+a waterfall in a tropical jungle
+a teddy bear sitting on a park bench
+a pair of sneakers on a wooden floor, product photo
+a cyberpunk street vendor selling noodles
+a white horse running on a beach
+a cottage with a thatched roof and a flower garden

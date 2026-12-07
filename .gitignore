@@ -1,0 +1,12 @@
+__pycache__/
+models/
+results/
+eval/
+*.onnx
+*.onnx.data
+*.npz
+check/
+logs/
+out/
+photos/
+results_pi/

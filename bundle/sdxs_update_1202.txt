@@ -1,0 +1,11 @@
+05_generate.py
+rp5diff/
+models/sdxs/meta.json
+bundle/pi_gallery.sh
+bundle/pi_draw.sh
+bundle/pi_photo.sh
+bundle/pi_upload.py
+models/sdxs/controlnet/model.int8-mixed.onnx
+models/sdxs/controlnet/model.int8-mixed.json
+models/sdxs/unet_ctrl/model.int8-mixed-xup2sc.onnx
+models/sdxs/unet_ctrl/model.int8-mixed-xup2sc.json

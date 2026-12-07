@@ -1,0 +1,33 @@
+# calibration 용 프롬프트 (평가용 prompts/eval.txt 와 겹치지 않게 유지)
+a photo of a golden retriever puppy sitting on green grass
+a red sports car parked on a city street at night, neon lights
+a bowl of ramen with egg and green onions, food photography
+an astronaut floating in space above the earth
+a watercolor painting of a mountain lake at sunrise
+portrait of an elderly fisherman with a white beard, dramatic lighting
+a cozy living room with a fireplace and bookshelves
+a futuristic city skyline with flying cars, digital art
+a close-up photo of a blue butterfly on a yellow flower
+an oil painting of a sailing ship in a storm
+a plate of colorful macarons on a marble table
+a snowy forest with tall pine trees and a small wooden cabin
+a black and white photo of a jazz musician playing saxophone
+a cute robot watering plants in a garden, 3d render
+a medieval castle on a hill surrounded by fog
+a child flying a kite on the beach at sunset
+a steaming cup of coffee next to an open book
+a tiger walking through a bamboo forest
+an isometric illustration of a tiny coffee shop
+a vintage bicycle leaning against a brick wall with ivy
+a hot air balloon festival over a desert at dawn
+a bowl of fresh strawberries and blueberries
+a lighthouse on a rocky cliff with crashing waves
+an anime style girl with silver hair holding an umbrella in the rain
+a wooden desk with a laptop, a plant and a lamp
+a herd of elephants crossing a river in africa
+a neon sign that glows in a dark alley
+a stained glass window with floral patterns
+a street market in bangkok with lanterns and food stalls
+a minimalist poster of a mountain and a sun
+a macro photo of dew drops on a spider web
+an old steam locomotive crossing a stone bridge
