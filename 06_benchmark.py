@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""06_benchmark.py — [RP5] 지연 시간 · 메모리 · 온도 측정
+"""06_benchmark.py — [RP5] measures latency, memory and temperature
 
-같은 프롬프트/seed 로 warmup 후 N 회 생성해 다음을 기록한다.
-  - step 당 UNet 시간, 텍스트 인코딩 / VAE 디코딩 시간, 합계 (중앙값)
-  - 컴포넌트별 로드 시간과 RSS 증가량, 단계별(텍스트/UNet/VAE) RSS 피크
-  - SoC 온도, 클럭, 스로틀링 플래그 (발열로 느려진 측정을 걸러내기 위함)
-  - --profile : ORT 프로파일로 층별 시간 → <tag>.<component>.layers.csv (09_analyze_layers.py 입력)
+After a warmup, generates N times with the same prompt/seed and records:
+  - UNet time per step, text encoding / VAE decoding time, total (medians)
+  - load time and RSS increase per component, RSS peak per stage (text/UNet/VAE)
+  - SoC temperature, clock, throttling flags (to filter out runs slowed down by heat)
+  - --profile : per-layer times from the ORT profiler → <tag>.<component>.layers.csv (input of 09_analyze_layers.py)
 
     python 06_benchmark.py --model-dir models/tiny-sd-lcm --threads 4 --tag fp32 --profile
     python 06_benchmark.py --model-dir models/tiny-sd-lcm --threads 4 --tag int8-mixed \
         --unet unet/model.int8-mixed.onnx --vae-decoder taesd_decoder --profile
 
-출력: results/<tag>.json, results/summary.csv (한 줄씩 누적 → 보고서 표)
+Output: results/<tag>.json, results/summary.csv (rows accumulate, one per line → report tables)
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ gen = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gen)
 
 def onnx_total_size(path) -> int:
-    """model.onnx + 외부 데이터(.data) 크기. (파이에 onnx 패키지를 설치하지 않아도 되게 여기서 직접 계산)"""
+    """Size of model.onnx + external data (.data). (Computed here so that the Pi does not need the onnx package.)"""
     path = Path(path)
     data = path.with_name(path.name + ".data")
     return path.stat().st_size + (data.stat().st_size if data.exists() else 0)
@@ -53,12 +53,12 @@ def main() -> None:
     p.add_argument("--guidance", type=float)
     p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"])
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--runs", type=int, default=3, help="측정 횟수")
-    p.add_argument("--warmup", type=int, default=1, help="측정에서 제외할 예열 횟수")
-    p.add_argument("--cooldown", type=float, default=0.0, help="run 사이 대기(초). 발열 누적을 줄인다")
-    p.add_argument("--tag", required=True, help="이 설정의 이름 (예: fp32, int8-mixed-taesd)")
+    p.add_argument("--runs", type=int, default=3, help="number of measured runs")
+    p.add_argument("--warmup", type=int, default=1, help="number of warmup runs, not measured")
+    p.add_argument("--cooldown", type=float, default=0.0, help="wait between runs (s), to keep heat from building up")
+    p.add_argument("--tag", required=True, help="name of this configuration (e.g. fp32, int8-mixed-taesd)")
     p.add_argument("--out", default="results")
-    p.add_argument("--profile", action="store_true", help="측정 후 1회 더 돌려 층별 시간을 저장")
+    p.add_argument("--profile", action="store_true", help="after measuring, run once more and save per-layer times")
     p.add_argument("--save-image", action="store_true")
     args = p.parse_args()
 
@@ -68,7 +68,7 @@ def main() -> None:
     pipe = gen.build_pipeline(args)
 
     load = {}
-    if not args.low_mem:  # low-mem 모드에서는 생성 도중에 올렸다 내리므로 여기서 미리 올리지 않는다
+    if not args.low_mem:  # low-mem mode loads and releases the sessions during generation, so do not preload them here
         for name in ("text_encoder", "unet", "vae_decoder"):
             before = rss_mb()
             pipe.session(name)
@@ -97,7 +97,7 @@ def main() -> None:
             kind = "warmup" if run["warmup"] else f"run {r - args.warmup + 1}"
             temp = f" {run['temp_c']:.0f}°C" if run["temp_c"] is not None else ""
             print(f"  [{kind}] step {statistics.median(t['unet_steps']):.3f}s × {len(t['unet_steps'])} | "
-                  f"text {t['text_encode']:.3f}s | vae {run['vae_decode']:.3f}s | 합계 {t['total_wo_load']:.3f}s |"
+                  f"text {t['text_encode']:.3f}s | vae {run['vae_decode']:.3f}s | total {t['total_wo_load']:.3f}s |"
                   f" RSS {run['peak_rss_mb']['unet']:.0f}/{run['peak_rss_mb']['vae']:.0f} MB{temp}", flush=True)
             if args.cooldown:
                 time.sleep(args.cooldown)
@@ -109,7 +109,7 @@ def main() -> None:
     med = statistics.median
     steps_all = [s for r in meas for s in r["unet_steps"]]
     temps = [r["temp_c"] for r in runs if r["temp_c"] is not None]
-    lazy_load = {k: round(v, 3) for k, v in runs[0]["load"].items()}  # low-mem 일 때 첫 run 의 로드 시간
+    lazy_load = {k: round(v, 3) for k, v in runs[0]["load"].items()}  # with low-mem: load times of the first run
     summary = {
         "step_median_s": med(steps_all), "step_min_s": min(steps_all), "step_max_s": max(steps_all),
         "unet_total_s": med(r["unet_total"] for r in meas), "text_s": med(r["text_encode"] for r in meas),
@@ -149,16 +149,16 @@ def main() -> None:
 
     print(f"\n[{args.tag}] step {summary['step_median_s']:.3f}s (min {summary['step_min_s']:.3f} / max "
           f"{summary['step_max_s']:.3f}) | UNet {summary['unet_total_s']:.2f}s + text {summary['text_s']:.2f}s + "
-          f"VAE {summary['vae_s']:.2f}s = {summary['total_s']:.2f}s | 로드 {summary['load_s']:.1f}s")
-    print(f"  RSS: 로드 후 {summary['rss_loaded_mb']:.0f} MB, 피크 {summary['peak_rss_mb']:.0f} MB "
-          f"(UNet 구간 {summary['peak_unet_mb']:.0f}, VAE 구간 {summary['peak_vae_mb']:.0f})"
-          + (f" | 온도 {temp_start:.0f}→{summary['temp_max_c']:.0f}°C" if temps else "")
+          f"VAE {summary['vae_s']:.2f}s = {summary['total_s']:.2f}s | load {summary['load_s']:.1f}s")
+    print(f"  RSS: after load {summary['rss_loaded_mb']:.0f} MB, peak {summary['peak_rss_mb']:.0f} MB "
+          f"(UNet stage {summary['peak_unet_mb']:.0f}, VAE stage {summary['peak_vae_mb']:.0f})"
+          + (f" | temp {temp_start:.0f}→{summary['temp_max_c']:.0f}°C" if temps else "")
           + (f" | throttled={summary['throttled']}" if summary["throttled"] else ""))
     if summary["throttled"] not in (None, "0x0"):
-        print("  [주의] 스로틀링/저전압 이력이 있습니다. 쿨러와 전원을 확인하고 다시 측정하세요.")
+        print("  [warning] throttling/under-voltage has occurred. Check the cooler and the power supply, then measure again.")
     if steps_all and max(steps_all) > 1.3 * min(steps_all) and len(steps_all) > 2:
-        print("  [참고] step 시간 편차가 큽니다(>30%). 발열이나 다른 프로세스의 영향일 수 있습니다.")
-    print(f"  저장: {out_dir / (args.tag + '.json')}, {csv_path}")
+        print("  [note] step times vary a lot (>30%). Heat or other processes may be the cause.")
+    print(f"  saved: {out_dir / (args.tag + '.json')}, {csv_path}")
 
     pipe.release()
     if args.profile:
@@ -173,7 +173,7 @@ def main() -> None:
             dst = out_dir / f"{args.tag}.{name}.layers.csv"
             write_layers_csv(rows, dst)
             if name == "unet":
-                print(f"\n[프로파일: unet] → {dst}")
+                print(f"\n[profile: unet] → {dst}")
                 print_summary(rows)
 
 

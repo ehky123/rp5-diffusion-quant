@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""09_analyze_layers.py — [PC/RP5] 층별 실측 시간 × 정적 특성(MACs·가중치·활성값 크기) 분석
+"""09_analyze_layers.py — [PC/RP5] measured per-layer times × static features (MACs, weight and activation sizes)
 
-06_benchmark.py --profile 이 만든 <tag>.unet.layers.csv 를 ONNX 그래프와 모듈 이름으로 맞춰 본다.
-  1) 한 번의 UNet 실행에서 Conv/MatMul/Gemm 이 차지하는 시간 vs 그 외(정규화·활성함수·Q/DQ 경계)
-  2) kind 별 FP32 → INT8 속도 이득 (민감도 순위와 나란히 놓고 mixed-precision 을 정하는 근거)
-  3) 단순 모델  시간 ≈ a·MACs + b·(가중치+출력 바이트)  를 맞춰 "연산 항 / 메모리 이동 항" 비중 추정
+Matches the <tag>.unet.layers.csv written by 06_benchmark.py --profile with the ONNX graph by module name.
+  1) time taken by Conv/MatMul/Gemm in one UNet run vs the rest (normalizations, activation functions, Q/DQ boundaries)
+  2) FP32 → INT8 speed-up per kind (to be set next to the sensitivity ranking when choosing the mixed precision)
+  3) fits the simple model  time ≈ a·MACs + b·(weight + output bytes)  to estimate the shares of the "compute term / memory-movement term"
 
     python 09_analyze_layers.py --model models/tiny-sd-lcm/unet/model.onnx \
         --fp32 results/fp32.unet.layers.csv --int8 results/int8-mixed.unet.layers.csv --out results/layer_table.csv
@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rp5diff.graph_utils import layer_features, scope_of  # noqa: E402
 from rp5diff.profiling import read_layers_csv  # noqa: E402
 
-# 곱셈-누산이 실제로 일어나는 런타임 연산 (FP32 / 정수 커널 / 동적 양자화)
+# runtime ops where the multiply-accumulates actually happen (FP32 / integer kernels / dynamic quantization)
 MAC_OPS = {"Conv", "FusedConv", "MatMul", "FusedMatMul", "Gemm", "FusedGemm", "QLinearConv", "QLinearMatMul",
            "QGemm", "ConvInteger", "MatMulInteger", "MatMulIntegerToFloat", "DynamicQuantizeMatMul"}
 INT_OPS = {"QLinearConv", "QLinearMatMul", "QGemm", "ConvInteger", "MatMulInteger", "MatMulIntegerToFloat",
@@ -39,7 +39,7 @@ def tensor_scope_map(model_path: str) -> dict[str, str]:
 
 
 def resolve_scope(row: dict, feats: dict, tmap: dict) -> str | None:
-    """런타임 노드 → 모듈 경로. ORT 가 레이아웃 변환 등으로 이름을 '<출력텐서>_nchwc' 처럼 바꾼 경우도 처리."""
+    """Runtime node → module path. Also handles names that ORT changed, e.g. to '<output tensor>_nchwc' in a layout transform."""
     if row["scope"] in feats:
         return row["scope"]
     name = row["node"]
@@ -54,9 +54,9 @@ def resolve_scope(row: dict, feats: dict, tmap: dict) -> str | None:
 
 def aggregate(csv_path: str, feats: dict, tmap: dict):
     rows = read_layers_csv(csv_path)
-    mod = defaultdict(float)  # scope → MAC 연산 시간(ms)
+    mod = defaultdict(float)  # scope → time in MAC ops (ms)
     is_int = defaultdict(bool)
-    other = defaultdict(float)  # op → ms (MAC 연산이 아니거나 모듈을 못 찾은 것)
+    other = defaultdict(float)  # op → ms (not a MAC op, or no module found)
     total = 0.0
     for r in rows:
         total += r["ms_per_call"]
@@ -98,9 +98,9 @@ def fit(table: list[dict], key: str) -> dict | None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--model", required=True, help="이름이 정규화된 FP32 ONNX (예: <model-dir>/unet/model.onnx)")
-    p.add_argument("--fp32", required=True, help="FP32 실행의 layers.csv")
-    p.add_argument("--int8", help="양자화 실행의 layers.csv (선택)")
+    p.add_argument("--model", required=True, help="FP32 ONNX with normalized node names (e.g. <model-dir>/unet/model.onnx)")
+    p.add_argument("--fp32", required=True, help="layers.csv of the FP32 run")
+    p.add_argument("--int8", help="layers.csv of the quantized run (optional)")
     p.add_argument("--out", default="layer_table.csv")
     args = p.parse_args()
 
@@ -123,16 +123,16 @@ def main() -> None:
         w.writerows(table)
 
     matched = sum(f_mod.values())
-    print(f"FP32: UNet 1회 커널 시간 {f_total:.1f} ms — Conv/MatMul/Gemm {100 * matched / max(f_total, 1e-9):.1f}%,"
-          f" 그 외 {100 * (f_total - matched) / max(f_total, 1e-9):.1f}%")
+    print(f"FP32: kernel time of one UNet run {f_total:.1f} ms — Conv/MatMul/Gemm {100 * matched / max(f_total, 1e-9):.1f}%,"
+          f" other {100 * (f_total - matched) / max(f_total, 1e-9):.1f}%")
     if args.int8:
         qm = sum(q_mod.values())
-        print(f"INT8: UNet 1회 커널 시간 {q_total:.1f} ms — Conv/MatMul/Gemm {100 * qm / max(q_total, 1e-9):.1f}%,"
-              f" 그 외 {100 * (q_total - qm) / max(q_total, 1e-9):.1f}%  → 전체 {f_total / max(q_total, 1e-9):.2f}x")
+        print(f"INT8: kernel time of one UNet run {q_total:.1f} ms — Conv/MatMul/Gemm {100 * qm / max(q_total, 1e-9):.1f}%,"
+              f" other {100 * (q_total - qm) / max(q_total, 1e-9):.1f}%  → overall {f_total / max(q_total, 1e-9):.2f}x")
     for label, other, total in (("FP32", f_other, f_total), ("INT8", q_other, q_total)):
         if other and total:
             top = sorted(other.items(), key=lambda kv: -kv[1])[:6]
-            print(f"  {label} '그 외' 상위: " + ", ".join(f"{k} {100 * v / total:.1f}%" for k, v in top))
+            print(f"  {label} top 'other' ops: " + ", ".join(f"{k} {100 * v / total:.1f}%" for k, v in top))
 
     total_macs = sum(r["macs"] for r in table) or 1.0
     kinds = defaultdict(lambda: [0.0, 0.0, 0.0, 0])
@@ -142,23 +142,23 @@ def main() -> None:
         k[1] += r["fp32_ms"]
         k[2] += r["int8_ms"] or 0.0
         k[3] += 1
-    print(f"\n{'kind':<14}{'모듈':>5}{'연산량%':>9}{'FP32 ms':>10}{'시간%':>8}" + (f"{'INT8 ms':>10}{'이득':>7}" if args.int8 else ""))
+    print(f"\n{'kind':<14}{'count':>5}{'MACs%':>9}{'FP32 ms':>10}{'time%':>8}" + (f"{'INT8 ms':>10}{'gain':>7}" if args.int8 else ""))
     for name, (macs, t32, t8, n) in sorted(kinds.items(), key=lambda kv: -kv[1][1]):
         line = f"{name:<14}{n:>5}{100 * macs / total_macs:>9.1f}{t32:>10.2f}{100 * t32 / max(f_total, 1e-9):>8.1f}"
         if args.int8:
             line += f"{t8:>10.2f}" + (f"{t32 / t8:>6.2f}x" if t8 else f"{'-':>7}")
         print(line)
 
-    print("\n단순 모델: 시간 ≈ a·MACs + b·(가중치+출력 바이트)   (층 종류·커널 차이를 무시한 거친 근사)")
+    print("\nSimple model: time ≈ a·MACs + b·(weight + output bytes)   (a rough fit that ignores layer types and kernel differences)")
     for label, key in (("FP32", "fp32_ms"),) + ((("INT8", "int8_ms"),) if args.int8 else ()):
         r = fit(table, key)
         if r is None:
-            print(f"  {label}: 표본이 부족해 맞추지 못함")
+            print(f"  {label}: not enough samples to fit")
             continue
-        print(f"  {label}: 유효 연산 처리량 ≈ {r['gmacs_per_s']:.2f} GMAC/s, 유효 메모리 이동 ≈ {r['gbytes_per_s']:.2f} GB/s,"
-              f" 메모리 항 비중 {100 * r['mem_term_share']:.0f}%, R²={r['r2']:.2f} (n={r['n']})")
-    print("  R² 가 낮으면 이 모델로는 설명이 안 된다는 뜻이다 (kind 별로 따로 맞추거나 커널별 특성을 추가할 것).")
-    print(f"\n층별 표 저장: {args.out}")
+        print(f"  {label}: effective compute throughput ≈ {r['gmacs_per_s']:.2f} GMAC/s, effective memory movement ≈ {r['gbytes_per_s']:.2f} GB/s,"
+              f" memory-term share {100 * r['mem_term_share']:.0f}%, R²={r['r2']:.2f} (n={r['n']})")
+    print("  A low R² means this model does not explain the data (fit each kind separately or add per-kernel features).")
+    print(f"\nper-layer table saved: {args.out}")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
-"""양자화 공용 함수 (PC 전용: onnx + onnxruntime.quantization 필요).
+"""Shared quantization functions (PC only: needs onnx + onnxruntime.quantization).
 
-03_quantize.py / 04_sensitivity.py 가 함께 쓴다.
+Used by both 03_quantize.py and 04_sensitivity.py.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from .graph_utils import (PRESET_EXCLUDE_KINDS, QUANT_OP_TYPES, consolidate_onnx
 QTYPES = {"qint8": QuantType.QInt8, "quint8": QuantType.QUInt8}
 CALIB_METHODS = {"minmax": CalibrationMethod.MinMax, "percentile": CalibrationMethod.Percentile,
                  "entropy": CalibrationMethod.Entropy}
-# 컴포넌트 → calibration 하위 폴더 (taesd 는 vae_decoder 와 같은 입력을 쓴다)
+# component → calibration subfolder (taesd uses the same inputs as vae_decoder)
 CALIB_SUBDIR = {"unet": "unet", "text_encoder": "text_encoder", "vae_decoder": "vae_decoder",
                 "taesd_decoder": "vae_decoder", "controlnet": "controlnet", "unet_ctrl": "unet_ctrl"}
 _DTYPE_BYTES = {onnx.TensorProto.FLOAT: 4, onnx.TensorProto.DOUBLE: 8, onnx.TensorProto.FLOAT16: 2,
@@ -34,10 +34,10 @@ _DTYPE_BYTES = {onnx.TensorProto.FLOAT: 4, onnx.TensorProto.DOUBLE: 8, onnx.Tens
 
 
 # --------------------------------------------------------------------------------------
-# calibration 데이터
+# Calibration data
 # --------------------------------------------------------------------------------------
 class NpzReader(CalibrationDataReader):
-    """02_collect_calib.py 가 저장한 npz 들을 ORT calibrator 에 공급."""
+    """Feeds the npz files saved by 02_collect_calib.py to the ORT calibrator."""
 
     def __init__(self, files, input_names):
         self.files = list(files)
@@ -69,12 +69,12 @@ def calib_files(calib_dir: str | Path, component: str) -> list[Path]:
     d = Path(calib_dir) / CALIB_SUBDIR[component]
     files = sorted(d.glob("*.npz"))
     if not files:
-        raise SystemExit(f"calibration 데이터가 없습니다: {d}\n먼저 02_collect_calib.py 를 실행하세요.")
+        raise SystemExit(f"No calibration data: {d}\nRun 02_collect_calib.py first.")
     return files
 
 
 def split_calib(files: list[Path], n_calib: int, n_eval: int, seed: int = 0) -> tuple[list[Path], list[Path]]:
-    """(calibration 용, 검증용) 으로 겹치지 않게 나눈다. 순서를 섞어 모든 timestep 이 고루 들어가게 한다."""
+    """Splits into non-overlapping (calibration, check) sets. Shuffles first so that all timesteps are evenly included."""
     perm = np.random.default_rng(seed).permutation(len(files))
     n_eval = max(1, min(n_eval, len(files) // 4)) if len(files) >= 4 else 1
     ev = [files[i] for i in sorted(perm[:n_eval])]
@@ -85,10 +85,10 @@ def split_calib(files: list[Path], n_calib: int, n_eval: int, seed: int = 0) -> 
 
 
 # --------------------------------------------------------------------------------------
-# 전처리 / 실행 / 비교
+# Preprocessing / running / comparing
 # --------------------------------------------------------------------------------------
 def preprocess(src: str | Path, force: bool = False) -> Path:
-    """ORT 권장 전처리(shape 추론 + 기본 그래프 최적화). 결과를 model.pre.onnx 로 캐시한다."""
+    """Preprocessing recommended by ORT (shape inference + basic graph optimization). Caches the result as model.pre.onnx."""
     from onnxruntime.quantization.shape_inference import quant_pre_process
 
     src = Path(src)
@@ -108,8 +108,8 @@ def preprocess(src: str | Path, force: bool = False) -> Path:
             quant_pre_process(str(src), str(dst), **kw)
             return dst
         except Exception as e:  # noqa: BLE001
-            print(f"[warn] 전처리 실패({extra or '기본 설정'}): {type(e).__name__}: {str(e)[:160]}")
-    print("[warn] 전처리를 건너뛰고 원본 모델을 그대로 양자화합니다.")
+            print(f"[warn] preprocessing failed ({extra or 'default settings'}): {type(e).__name__}: {str(e)[:160]}")
+    print("[warn] skipping preprocessing; quantizing the original model as is.")
     return src
 
 
@@ -129,14 +129,14 @@ def run_on_files(path: str | Path, files: list[Path], threads: int | None = None
     for f in files:
         with np.load(f) as z:
             res = sess.run(None, {k: z[k] for k in names})
-            # 출력이 여러 개인 모델(controlnet)은 모든 출력을 이어 붙여 비교한다
+            # for models with several outputs (controlnet), all outputs are concatenated and compared
             outs.append(res[0] if len(res) == 1 else np.concatenate([r.ravel() for r in res]))
     del sess
     return outs
 
 
 def compare(ref: list[np.ndarray], out: list[np.ndarray]) -> dict:
-    """FP32 출력 대비 오차. SQNR(dB) 이 클수록 좋다 (대략 6dB ≈ 1bit)."""
+    """Error against the FP32 output. Higher SQNR (dB) is better (roughly 6 dB ≈ 1 bit)."""
     a = np.concatenate([r.ravel() for r in ref]).astype(np.float64)
     b = np.concatenate([o.ravel() for o in out]).astype(np.float64)
     noise, sig = float(((a - b) ** 2).sum()), float((a**2).sum())
@@ -148,11 +148,11 @@ def compare(ref: list[np.ndarray], out: list[np.ndarray]) -> dict:
 
 
 # --------------------------------------------------------------------------------------
-# 어떤 층을 FP32 로 남길지
+# Which layers to keep in FP32
 # --------------------------------------------------------------------------------------
 def select_exclusions(model_path, preset: str, op_types=QUANT_OP_TYPES, extra_kinds=(), regexes=(),
                       sensitivity: str | None = None, top_k: int = 0, sqnr_below: float | None = None):
-    """(FP32 로 남길 노드 이름 목록, 요약 dict)."""
+    """(list of node names to keep in FP32, summary dict)."""
     m = onnx.load(str(model_path), load_external_data=False)
     q = [(n, b, k) for n, b, k in quantizable_nodes(m) if n.op_type in op_types]
     kinds = set(PRESET_EXCLUDE_KINDS[preset]) | set(extra_kinds)
@@ -162,7 +162,7 @@ def select_exclusions(model_path, preset: str, op_types=QUANT_OP_TYPES, extra_ki
         excl |= {n.name for n, _, _ in q if pat.search(n.name)}
     picked = []
     if sensitivity:
-        groups = json.loads(Path(sensitivity).read_text(encoding="utf-8"))["groups"]  # 민감한 순으로 정렬돼 있음
+        groups = json.loads(Path(sensitivity).read_text(encoding="utf-8"))["groups"]  # sorted from the most sensitive
         chosen = list(groups[:top_k]) if top_k else []
         if sqnr_below is not None:
             chosen += [g for g in groups if g["sqnr_db"] < sqnr_below and g not in chosen]
@@ -182,12 +182,12 @@ def select_exclusions(model_path, preset: str, op_types=QUANT_OP_TYPES, extra_ki
 
 
 # --------------------------------------------------------------------------------------
-# 정적 / 동적 양자화
+# Static / dynamic quantization
 # --------------------------------------------------------------------------------------
 def static_quantize(src, dst, files, *, exclude=None, only=None, op_types=QUANT_OP_TYPES, act_type="qint8",
                     weight_type="qint8", per_channel=True, reduce_range=False, calib_method="minmax",
                     percentile=99.999, cache_key="", extra_options=None) -> Path:
-    """QDQ 포맷 정적 양자화. calibration 범위는 JSON 으로 캐시해 반복 실행(민감도 분석)을 빠르게 한다."""
+    """Static quantization in QDQ format. Calibration ranges are cached as JSON to speed up repeated runs (sensitivity analysis)."""
     src, dst = Path(src), Path(dst)
     for stale in (dst, dst.with_name(dst.name + ".data")):
         if stale.exists():
@@ -225,7 +225,7 @@ def static_quantize(src, dst, files, *, exclude=None, only=None, op_types=QUANT_
 
 
 def dynamic_quantize(src, dst, *, exclude=None, op_types=QUANT_OP_TYPES, weight_type="qint8") -> Path:
-    """동적 양자화: 가중치만 미리 INT8, 활성값 범위는 실행 시 계산 (calibration 불필요, 정적보다 느림)."""
+    """Dynamic quantization: only the weights are INT8 in advance; activation ranges are computed at run time (no calibration, slower than static)."""
     src, dst = Path(src), Path(dst)
     for stale in (dst, dst.with_name(dst.name + ".data")):
         if stale.exists():
@@ -244,10 +244,10 @@ def dynamic_quantize(src, dst, *, exclude=None, op_types=QUANT_OP_TYPES, weight_
 
 
 # --------------------------------------------------------------------------------------
-# W4 시뮬레이션: 가중치를 4bit 격자로 fake-quant 한 FP32 모델을 만든 뒤 INT8 QDQ 를 적용
+# W4 simulation: build an FP32 model whose weights are fake-quantized to a 4-bit grid, then apply INT8 QDQ
 # --------------------------------------------------------------------------------------
 def weight_tensor_of(node: onnx.NodeProto, inits: dict) -> tuple[str, int] | None:
-    """(가중치 initializer 이름, 출력 채널 축)."""
+    """(weight initializer name, output-channel axis)."""
     if node.op_type == "Conv":
         return (node.input[1], 0) if node.input[1] in inits else None
     if node.op_type == "Gemm":
@@ -264,7 +264,7 @@ def weight_tensor_of(node: onnx.NodeProto, inits: dict) -> tuple[str, int] | Non
 
 
 def _fake_quant(w: np.ndarray, bits: int, axis: int, clip: str):
-    """채널별 대칭 균일 양자화 → 역양자화. clip='mse' 면 채널마다 MSE 가 최소인 clipping 비율을 탐색."""
+    """Per-channel symmetric uniform quantization → dequantization. With clip='mse', searches each channel for the clipping ratio with the lowest MSE."""
     qmax = 2 ** (bits - 1) - 1
     wm = np.moveaxis(w, axis, 0)
     shp = wm.shape
@@ -314,7 +314,7 @@ def fake_quant_weights(src, dst, node_names, bits: int = 4, clip: str = "mse") -
 
 
 def effective_size_mb(model_path, quantized: set[str], w4: set[str] = frozenset()) -> dict:
-    """이론적 가중치 크기(MB): 양자화 층은 8bit(또는 4bit), 나머지는 원래 dtype 그대로라고 가정."""
+    """Theoretical weight size (MB), assuming 8 bits (or 4 bits) for quantized layers and the original dtype for the rest."""
     m = onnx.load(str(model_path), load_external_data=False)
     inits = {i.name: i for i in m.graph.initializer}
     total = sum(int(np.prod(t.dims)) * _DTYPE_BYTES.get(t.data_type, 4) for t in m.graph.initializer)

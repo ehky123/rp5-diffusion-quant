@@ -1,4 +1,4 @@
-"""ONNX Runtime 프로파일(JSON) → 노드/연산 종류별 시간 집계."""
+"""ONNX Runtime profile (JSON) → time totals per node / op type."""
 from __future__ import annotations
 
 import csv
@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def runtime_scope(node_name: str) -> str:
-    """런타임 그래프의 노드 이름 → 모듈 경로. ORT 가 붙이는 'fused ' 접두사 등을 제거."""
+    """Node name in the runtime graph → module path. Removes prefixes such as 'fused ' that ORT adds."""
     name = node_name
     for prefix in ("fused ", "Fused "):
         if name.startswith(prefix):
@@ -24,7 +24,7 @@ def _to_int(v) -> int:
 
 
 def load_profile(path: str | Path) -> list[dict]:
-    """노드별 {node, scope, op, calls, total_us, ms_per_call, param_bytes, out_bytes} (시간 내림차순)."""
+    """Per node: {node, scope, op, calls, total_us, ms_per_call, param_bytes, out_bytes} (slowest first)."""
     with open(path, encoding="utf-8") as f:
         events = json.load(f)
     rows: dict[str, dict] = {}
@@ -68,7 +68,7 @@ def read_layers_csv(path: str | Path) -> list[dict]:
 
 
 def by_op(rows: list[dict]) -> list[tuple[str, float, int]]:
-    """[(op, 1회 실행당 ms 합, 노드 수)] 시간 내림차순."""
+    """[(op, total ms per run, number of nodes)], slowest first."""
     agg: dict[str, list] = defaultdict(lambda: [0.0, 0])
     for r in rows:
         agg[r["op"]][0] += r["ms_per_call"]
@@ -78,10 +78,10 @@ def by_op(rows: list[dict]) -> list[tuple[str, float, int]]:
 
 def print_summary(rows: list[dict], top: int = 12) -> None:
     total = sum(r["ms_per_call"] for r in rows) or 1e-9
-    print(f"  1회 실행당 커널 시간 합: {total:.1f} ms, 노드 {len(rows)} 개")
-    print("  [연산 종류별]")
+    print(f"  total kernel time per run: {total:.1f} ms, {len(rows)} nodes")
+    print("  [per op type]")
     for op, ms, n in by_op(rows)[:top]:
-        print(f"    {op:<28}{ms:>10.2f} ms {100 * ms / total:>6.1f}%  ({n} 노드)")
-    print("  [가장 느린 노드]")
+        print(f"    {op:<28}{ms:>10.2f} ms {100 * ms / total:>6.1f}%  ({n} nodes)")
+    print("  [slowest nodes]")
     for r in rows[:top]:
         print(f"    {r['ms_per_call']:>9.2f} ms {100 * r['ms_per_call'] / total:>5.1f}%  {r['op']:<16} {r['node'][:70]}")

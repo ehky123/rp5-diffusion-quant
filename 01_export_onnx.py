@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""01_export_onnx.py — [PC 에서 실행] diffusers 모델 → 고정 shape ONNX
+"""01_export_onnx.py — [run on the PC] diffusers model → fixed-shape ONNX
 
-text_encoder / unet / vae_decoder (/ taesd_decoder) 를 각각 ONNX 로 내보내고,
-파이(RP5)에서 torch 없이 돌릴 수 있도록 tokenizer.json 과 meta.json 을 함께 저장한다.
+Exports text_encoder / unet / vae_decoder (/ taesd_decoder) as separate ONNX files and
+saves tokenizer.json and meta.json with them, so that the Pi (RP5) can run them without torch.
 
-예)
+Examples:
     python 01_export_onnx.py --list
     python 01_export_onnx.py --preset tiny-sd-lcm --out models/tiny-sd-lcm
     python 01_export_onnx.py --preset sd15-lcm   --out models/sd15-lcm --height 512 --width 512
@@ -25,60 +25,61 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# 후보 모델 프리셋 ---------------------------------------------------------------------
-# sampler/steps/guidance 는 "그 모델이 의도한 기본 추론 설정"이며 생성 시 덮어쓸 수 있다.
+# Candidate model presets ------------------------------------------------------------
+# sampler/steps/guidance are the default inference settings each model was made for;
+# they can be overridden at generation time.
 PRESETS: dict[str, dict] = {
-    # --- FP32 베이스라인(병목 파악용): 일반 SD, CFG 때문에 step 당 UNet 2회 ---
+    # --- FP32 baselines (to find the bottlenecks): plain SD, 2 UNet calls per step because of CFG ---
     "sd15": dict(repo="stable-diffusion-v1-5/stable-diffusion-v1-5", sampler="euler", steps=20, guidance=7.5,
-                 note="SD 1.5 원본 (UNet 860M). RP5 에서는 '느린 기준선' 용도"),
+                 note="Original SD 1.5 (UNet 860M). A 'slow baseline' on the RP5"),
     "tiny-sd": dict(repo="segmind/tiny-sd", sampler="euler", steps=20, guidance=7.5,
-                    note="BK-SDM 방식 블록 제거 증류 (Segmind). SD1.5 계열 소형 UNet"),
+                    note="Block-removal distillation in the BK-SDM style (Segmind). Small SD1.5-family UNet"),
     "small-sd": dict(repo="segmind/small-sd", sampler="euler", steps=20, guidance=7.5,
-                     note="tiny-sd 보다 블록을 덜 제거한 버전"),
+                     note="Fewer blocks removed than in tiny-sd"),
     "bk-sdm-tiny": dict(repo="nota-ai/bk-sdm-tiny", sampler="euler", steps=20, guidance=7.5,
-                        note="BK-SDM-Tiny 원본 (Nota AI)"),
-    # --- few-step (4~8 step, CFG 없음 → step 당 UNet 1회) ---
+                        note="Original BK-SDM-Tiny (Nota AI)"),
+    # --- few-step (4-8 steps, no CFG → 1 UNet call per step) ---
     "sd15-lcm": dict(repo="stable-diffusion-v1-5/stable-diffusion-v1-5", lora="latent-consistency/lcm-lora-sdv1-5",
-                     sampler="lcm", steps=4, guidance=1.0, note="SD1.5 + LCM-LoRA 를 가중치에 병합"),
+                     sampler="lcm", steps=4, guidance=1.0, note="SD1.5 with LCM-LoRA merged into the weights"),
     "lcm-dreamshaper": dict(repo="SimianLuo/LCM_Dreamshaper_v7", sampler="lcm", steps=4, guidance=8.0,
-                            note="LCM 정식 증류 모델 (guidance 가 w-embedding 으로 들어감)"),
+                            note="Official LCM distilled model (guidance enters as a w-embedding)"),
     "tiny-sd-lcm": dict(repo="akameswa/lcm-tiny-sd", sampler="lcm", steps=4, guidance=1.0,
-                        note="tiny-sd + 전용 LCM-LoRA 병합본 (개인 업로드 커뮤니티 모델 — 품질은 직접 확인 필요)"),
+                        note="tiny-sd with its own LCM-LoRA merged (community upload by an individual; check the quality yourself)"),
     # --- 1-step ---
     "sd-turbo": dict(repo="stabilityai/sd-turbo", sampler="euler", steps=1, guidance=0.0,
-                     note="SD2.1 기반 ADD 증류. 1~4 step. 텍스트 인코더가 OpenCLIP ViT-H 라 더 큼"),
+                     note="ADD distillation of SD2.1. 1-4 steps. Larger, because the text encoder is OpenCLIP ViT-H"),
     "sdxs": dict(repo="IDKiro/sdxs-512-dreamshaper", sampler="euler", steps=1, guidance=0.0,
-                 note="SDXS-512-DreamShaper: 소형 UNet + TAESD, 1-step (SD1.5 계열)"),
+                 note="SDXS-512-DreamShaper: small UNet + TAESD, 1-step (SD1.5 family)"),
     "sdxs-0.9": dict(repo="IDKiro/sdxs-512-0.9", sampler="euler", steps=1, guidance=0.0,
-                     note="SDXS-512-0.9: SD2.1-base 계열, 1-step"),
+                     note="SDXS-512-0.9: SD2.1-base family, 1-step"),
 }
-DEFAULT_TAESD = "madebyollin/taesd"  # SD1.x / SD2.x latent 공용 초소형 디코더
+DEFAULT_TAESD = "madebyollin/taesd"  # tiny decoder shared by SD1.x / SD2.x latents
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--list", action="store_true", help="프리셋 목록 출력 후 종료")
-    p.add_argument("--preset", choices=sorted(PRESETS), help="후보 모델 프리셋")
-    p.add_argument("--repo", help="HF repo id 또는 로컬 diffusers 디렉터리 (프리셋 대신/덮어쓰기)")
-    p.add_argument("--out", help="출력 디렉터리 (기본: models/<preset>)")
+    p.add_argument("--list", action="store_true", help="print the preset list and exit")
+    p.add_argument("--preset", choices=sorted(PRESETS), help="candidate model preset")
+    p.add_argument("--repo", help="HF repo id or local diffusers directory (instead of the preset, or overriding it)")
+    p.add_argument("--out", help="output directory (default: models/<preset>)")
     p.add_argument("--height", type=int, default=512)
     p.add_argument("--width", type=int, default=512)
-    p.add_argument("--lora", help="UNet 에 병합할 LoRA repo/경로 (예: latent-consistency/lcm-lora-sdv1-5)")
-    p.add_argument("--lora-weight-name", help="LoRA 파일명이 여러 개일 때 지정")
+    p.add_argument("--lora", help="LoRA repo/path to merge into the UNet (e.g. latent-consistency/lcm-lora-sdv1-5)")
+    p.add_argument("--lora-weight-name", help="LoRA file name, when the repo has several")
     p.add_argument("--lora-scale", type=float, default=1.0)
     p.add_argument("--taesd", default=DEFAULT_TAESD,
-                   help=f"추가로 내보낼 Tiny AutoEncoder repo (기본 {DEFAULT_TAESD}, 'none' 이면 생략)")
+                   help=f"Tiny AutoEncoder repo to export as well (default {DEFAULT_TAESD}; 'none' skips it)")
     p.add_argument("--vae-latent-size", type=int, default=0,
-                   help="VAE 디코더를 이 latent 크기(정사각)로 내보냄 → 파이프라인이 자동으로 타일 디코딩. 0=UNet 과 동일")
+                   help="export the VAE decoder for this (square) latent size -> the pipeline then decodes in tiles. 0 = same as the UNet")
     p.add_argument("--components", nargs="+", default=["text_encoder", "unet", "vae_decoder", "taesd_decoder"],
                    choices=["text_encoder", "unet", "vae_decoder", "taesd_decoder"])
-    p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"], help="meta.json 기본 sampler 덮어쓰기")
-    p.add_argument("--steps", type=int, help="meta.json 기본 step 수 덮어쓰기")
-    p.add_argument("--guidance", type=float, help="meta.json 기본 guidance scale 덮어쓰기")
+    p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"], help="override the default sampler in meta.json")
+    p.add_argument("--steps", type=int, help="override the default number of steps in meta.json")
+    p.add_argument("--guidance", type=float, help="override the default guidance scale in meta.json")
     p.add_argument("--exporter", choices=["auto", "dynamo", "legacy"], default="auto",
-                   help="torch.onnx exporter. auto: torch>=2.9 는 dynamo, 그 외 legacy(TorchScript)")
-    p.add_argument("--opset", type=int, default=0, help="0=exporter 기본 (dynamo 18 / legacy 17)")
-    p.add_argument("--no-verify", action="store_true", help="ORT 로 torch 출력과 비교하는 검증 생략")
+                   help="torch.onnx exporter. auto: dynamo for torch>=2.9, legacy (TorchScript) otherwise")
+    p.add_argument("--opset", type=int, default=0, help="0 = exporter default (dynamo 18 / legacy 17)")
+    p.add_argument("--no-verify", action="store_true", help="skip the check that compares ORT outputs with torch outputs")
     return p.parse_args()
 
 
@@ -90,7 +91,7 @@ def print_presets() -> None:
 
 
 # --------------------------------------------------------------------------------------
-# export 래퍼 (속성 이름 'm' 은 노드 이름 정규화에서 제거된다)
+# Export wrappers (the attribute name 'm' is removed when node names are normalized)
 # --------------------------------------------------------------------------------------
 def build_wrappers():
     import torch
@@ -120,7 +121,7 @@ def build_wrappers():
             return self.m(sample, timestep, encoder_hidden_states, timestep_cond=timestep_cond, return_dict=False)[0]
 
     class VaeDecoderWrapper(torch.nn.Module):
-        """UNet latent 를 그대로 받아 [-1,1] 이미지를 낸다 (scaling/shift 를 그래프에 포함)."""
+        """Takes the UNet latent as is and outputs a [-1,1] image (scaling/shift are inside the graph)."""
 
         def __init__(self, m):
             super().__init__()
@@ -140,7 +141,7 @@ def pick_exporter(choice: str) -> str:
 
     has_dynamo = "dynamo" in inspect.signature(torch.onnx.export).parameters
     if choice == "dynamo" and not has_dynamo:
-        raise SystemExit("이 torch 버전에는 dynamo exporter 가 없습니다. --exporter legacy 를 쓰세요.")
+        raise SystemExit("This torch version has no dynamo exporter. Use --exporter legacy.")
     if choice != "auto":
         return choice
     major, minor = (int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
@@ -169,7 +170,7 @@ def torch_export(module, args, input_names, output_names, raw_path: Path, export
 
 def export_component(name, module, args, input_names, output_names, dst: Path, exporter: str, opset: int,
                      verify: bool) -> dict:
-    """ONNX export → 노드 이름 정규화 → 저장 → (선택) ORT 로 수치 검증."""
+    """ONNX export → normalize node names → save → (optional) numerical check with ORT."""
     import onnx
     import torch
 
@@ -192,12 +193,12 @@ def export_component(name, module, args, input_names, output_names, dst: Path, e
                 break
             except Exception as e:  # noqa: BLE001
                 last_err = e
-                print(f"  [warn] {name}: {exp} exporter 실패 → 다른 exporter 시도 ({type(e).__name__}: {str(e)[:200]})")
+                print(f"  [warn] {name}: {exp} exporter failed -> trying the other exporter ({type(e).__name__}: {str(e)[:200]})")
                 for f in Path(td).iterdir():
                     f.unlink()
         if used is None:
-            raise RuntimeError(f"{name} export 실패") from last_err
-        model = onnx.load(str(raw))  # 외부 데이터 포함 로드
+            raise RuntimeError(f"{name} export failed") from last_err
+        model = onnx.load(str(raw))  # loads the external data too
         scoped = normalize_node_names(model, wrapper_attr="m")
         external = save_onnx(model, dst)
         n_nodes = len(model.graph.node)
@@ -227,12 +228,12 @@ def export_component(name, module, args, input_names, output_names, dst: Path, e
 
 
 def save_tokenizer(tokenizer, out_dir: Path, repo: str) -> None:
-    """tokenizers 라이브러리만으로 읽을 수 있는 tokenizer.json 을 보장한다."""
+    """Makes sure there is a tokenizer.json that the tokenizers library alone can read."""
     tdir = out_dir / "tokenizer"
     tokenizer.save_pretrained(str(tdir))
     if (tdir / "tokenizer.json").exists():
         return
-    # 구버전 transformers 의 slow CLIPTokenizer → fast 로 변환
+    # older transformers versions save a slow CLIPTokenizer → convert it to the fast one
     from transformers import CLIPTokenizerFast
 
     try:
@@ -241,7 +242,7 @@ def save_tokenizer(tokenizer, out_dir: Path, repo: str) -> None:
         fast = CLIPTokenizerFast.from_pretrained(repo, subfolder="tokenizer")
     fast.save_pretrained(str(tdir))
     if not (tdir / "tokenizer.json").exists():
-        raise RuntimeError("tokenizer.json 을 만들지 못했습니다. transformers 를 업데이트해 보세요.")
+        raise RuntimeError("Could not create tokenizer.json. Try updating transformers.")
 
 
 def check_tokenizer(tokenizer, out_dir: Path, meta: dict) -> None:
@@ -262,10 +263,10 @@ def check_tokenizer(tokenizer, out_dir: Path, meta: dict) -> None:
         if ref.shape != mine.shape or not np.array_equal(ref, mine):
             bad += 1
     if bad:
-        print(f"  [warn] tokenizers 경로와 transformers 토크나이저 결과가 {bad}/{len(samples)} 개 프롬프트에서 다릅니다. "
-              "pad_token 설정이나 transformers 버전을 확인하세요.")
+        print(f"  [warn] the tokenizers path and the transformers tokenizer disagree on {bad}/{len(samples)} prompts. "
+              "Check the pad_token setting or the transformers version.")
     else:
-        print("  tokenizer      OK (tokenizers 단독 결과 == transformers 결과)")
+        print("  tokenizer      OK (tokenizers alone == transformers)")
 
 
 def default_sampling(pipe, args, preset: dict) -> dict:
@@ -281,7 +282,7 @@ def default_sampling(pipe, args, preset: dict) -> dict:
     elif "lcm" in lora or cls == "LCMScheduler":
         d = dict(sampler="lcm", steps=4, guidance_scale=1.0)
     elif spacing == "trailing":
-        d = dict(sampler="euler", steps=1, guidance_scale=0.0)  # turbo 류로 추정
+        d = dict(sampler="euler", steps=1, guidance_scale=0.0)  # assume a turbo-type model
     else:
         d = dict(sampler="euler", steps=20, guidance_scale=7.5)
     if args.sampler:
@@ -301,11 +302,11 @@ def main() -> None:
     preset = PRESETS.get(args.preset, {}) if args.preset else {}
     repo = args.repo or preset.get("repo")
     if not repo:
-        raise SystemExit("--preset 또는 --repo 가 필요합니다. (--list 로 프리셋 확인)")
+        raise SystemExit("--preset or --repo is required. (--list shows the presets)")
     lora = args.lora or preset.get("lora")
     out_dir = Path(args.out or f"models/{args.preset or Path(repo).name}")
     if args.height % 8 or args.width % 8:
-        raise SystemExit("height/width 는 8 의 배수여야 합니다.")
+        raise SystemExit("height/width must be multiples of 8.")
 
     import diffusers
     import torch
@@ -313,19 +314,19 @@ def main() -> None:
 
     torch.manual_seed(0)
     exporter = pick_exporter(args.exporter)
-    print(f"[1/4] 파이프라인 로드: {repo}" + (f"  (+LoRA {lora})" if lora else ""))
+    print(f"[1/4] loading pipeline: {repo}" + (f"  (+LoRA {lora})" if lora else ""))
     pipe = DiffusionPipeline.from_pretrained(repo, torch_dtype=torch.float32, safety_checker=None)
     for attr in ("unet", "text_encoder", "tokenizer", "vae", "scheduler"):
         if getattr(pipe, attr, None) is None:
-            raise SystemExit(f"이 파이프라인에는 '{attr}' 가 없습니다. SD1.x/2.x 계열(UNet) 모델만 지원합니다.")
+            raise SystemExit(f"This pipeline has no '{attr}'. Only SD1.x/2.x-family (UNet) models are supported.")
     if getattr(pipe, "text_encoder_2", None) is not None:
-        raise SystemExit("SDXL 계열(텍스트 인코더 2개)은 이 스크립트 범위 밖입니다.")
+        raise SystemExit("SDXL-family models (two text encoders) are outside the scope of this script.")
     if lora:
         kw = {"weight_name": args.lora_weight_name} if args.lora_weight_name else {}
         pipe.load_lora_weights(lora, **kw)
         pipe.fuse_lora(lora_scale=args.lora_scale)
         pipe.unload_lora_weights()
-        print(f"      LoRA 병합 완료 (scale={args.lora_scale})")
+        print(f"      LoRA merged (scale={args.lora_scale})")
 
     unet, text_encoder, vae, tokenizer = pipe.unet.eval(), pipe.text_encoder.eval(), pipe.vae.eval(), pipe.tokenizer
     TextW, UNetW, UNetCondW, VaeW = build_wrappers()
@@ -340,7 +341,7 @@ def main() -> None:
     cond_dim = getattr(unet.config, "time_cond_proj_dim", None)
     lat_ch = int(unet.config.in_channels)
     if lat_ch != 4:
-        raise SystemExit(f"UNet in_channels={lat_ch}: inpainting/특수 모델은 지원하지 않습니다.")
+        raise SystemExit(f"UNet in_channels={lat_ch}: inpainting/special models are not supported.")
 
     sc = pipe.scheduler.config
     meta = {
@@ -370,15 +371,15 @@ def main() -> None:
                    "time": time.strftime("%Y-%m-%d %H:%M:%S")},
     }
     if meta["scheduler"]["beta_schedule"] not in ("scaled_linear", "linear"):
-        raise SystemExit(f"beta_schedule={meta['scheduler']['beta_schedule']} 는 지원하지 않습니다.")
+        raise SystemExit(f"beta_schedule={meta['scheduler']['beta_schedule']} is not supported.")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prev_meta = {}
-    if (out_dir / "meta.json").exists():  # 일부 컴포넌트만 다시 내보낼 때 기존 정보 유지
+    if (out_dir / "meta.json").exists():  # keep the existing entries when only some components are re-exported
         prev_meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
         meta["components"] = dict(prev_meta.get("components", {}))
 
-    print(f"[2/4] 토크나이저 저장 → {out_dir / 'tokenizer'}")
+    print(f"[2/4] saving tokenizer -> {out_dir / 'tokenizer'}")
     save_tokenizer(tokenizer, out_dir, repo)
     check_tokenizer(tokenizer, out_dir, meta)
 
@@ -421,7 +422,7 @@ def main() -> None:
 
     if "taesd_decoder" in args.components and args.taesd.lower() != "none":
         if isinstance(vae, AutoencoderTiny):
-            print("  taesd_decoder  (파이프라인의 VAE 가 이미 Tiny AutoEncoder 이므로 생략)")
+            print("  taesd_decoder  (skipped: the pipeline's VAE is already a Tiny AutoEncoder)")
         else:
             taesd = AutoencoderTiny.from_pretrained(args.taesd, torch_dtype=torch.float32).eval()
             lat = torch.randn(1, lat_ch, vh, vw)
@@ -432,18 +433,18 @@ def main() -> None:
 
     for key in ("text_encoder", "unet", "vae_decoder"):
         if key not in meta["components"]:
-            raise SystemExit(f"'{key}' 가 한 번도 export 되지 않았습니다. --components 에 포함하세요.")
+            raise SystemExit(f"'{key}' has never been exported. Add it to --components.")
     meta["export"]["report"] = {**prev_meta.get("export", {}).get("report", {}), **report}
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print(f"[4/4] 완료 → {out_dir}")
-    print(f"      기본 추론 설정: {meta['defaults']}")
+    print(f"[4/4] done -> {out_dir}")
+    print(f"      default inference settings: {meta['defaults']}")
     if verify:
         for k, r in report.items():
             rel = r["verify_max_abs_diff"] / max(r["verify_ref_abs_max"], 1e-12)
             if rel > 1e-2:
-                print(f"  [warn] {k}: ORT 와 torch 출력 차이가 큽니다 (상대오차 {rel:.1e}). export 를 확인하세요.")
-    print("      다음 단계: python 05_generate.py --model-dir", out_dir, '--prompt "a photo of a cat"')
+                print(f"  [warn] {k}: large difference between ORT and torch outputs (relative error {rel:.1e}). Check the export.")
+    print("      next step: python 05_generate.py --model-dir", out_dir, '--prompt "a photo of a cat"')
 
 
 if __name__ == "__main__":

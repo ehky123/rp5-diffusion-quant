@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""tools/compare_sheet.py — [PC] 07_evaluate.py 의 결과 폴더를 한 장짜리 비교 시트로 만든다.
+"""tools/compare_sheet.py — [PC] turns a 07_evaluate.py result folder into a one-page comparison sheet.
 
-열 = variant (첫 번째가 기준), 행 = 프롬프트. 칸마다 기준 대비 PSNR 을 적는다.
-07_evaluate.py 의 grid.png 보다 크게(기본 384px) 보고 싶을 때 쓴다.
+Columns = variants (the first one is the reference), rows = prompts. Each cell shows the PSNR against the reference.
+Use it to see the images larger than in the grid.png of 07_evaluate.py (384 px by default).
 
-    python tools/compare_sheet.py --eval-dir eval/sdxs                       # 프롬프트 6개씩 여러 장
-    python tools/compare_sheet.py --eval-dir eval/sdxs --worst int8-mixed    # 그 variant 의 PSNR 이 가장 낮은 6장
+    python tools/compare_sheet.py --eval-dir eval/sdxs                       # several sheets, 6 prompts each
+    python tools/compare_sheet.py --eval-dir eval/sdxs --worst int8-mixed    # the 6 images with the lowest PSNR for that variant
 
-출력: <eval-dir>/sheet_p1.png, sheet_p2.png, ...  또는  <eval-dir>/sheet_worst_<variant>.png
+Output: <eval-dir>/sheet_p1.png, sheet_p2.png, ...  or  <eval-dir>/sheet_worst_<variant>.png
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def psnr(a: np.ndarray, b: np.ndarray) -> float:
 def font(size: int):
     try:
         return ImageFont.load_default(size=size)
-    except TypeError:  # 구버전 pillow
+    except TypeError:  # older pillow
         return ImageFont.load_default()
 
 
@@ -65,18 +65,18 @@ def make_sheet(eval_dir: Path, names: list[str], jobs: list[tuple[int, int]], pr
                 draw.rectangle((box[0] - 4, box[1] - 3, box[2] + 4, box[3] + 3), fill="white")
                 draw.text((x + 6, y + rowh + 5), label, fill="black", font=f_cell)
     sheet.save(dst)
-    print(f"저장: {dst}  {sheet.size}")
+    print(f"saved: {dst}  {sheet.size}")
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--eval-dir", required=True, help="07_evaluate.py 의 --out 폴더")
+    p.add_argument("--eval-dir", required=True, help="the --out folder of 07_evaluate.py")
     p.add_argument("--prompts", default=str(Path(__file__).resolve().parent.parent / "prompts" / "eval.txt"))
-    p.add_argument("--variants", nargs="+", help="열 순서 (기본: metrics.json 의 순서). 첫 번째가 기준")
-    p.add_argument("--seed", type=int, default=0, help="쪽 나눔 시트에 쓸 seed")
-    p.add_argument("--rows", type=int, default=6, help="한 장에 넣을 행 수")
+    p.add_argument("--variants", nargs="+", help="column order (default: the order in metrics.json). The first one is the reference")
+    p.add_argument("--seed", type=int, default=0, help="seed to use for the paged sheets")
+    p.add_argument("--rows", type=int, default=6, help="rows per sheet")
     p.add_argument("--thumb", type=int, default=384)
-    p.add_argument("--worst", help="이 variant 의 PSNR 이 가장 낮은 (프롬프트, seed) 만 모은 시트")
+    p.add_argument("--worst", help="a sheet of only the (prompt, seed) pairs with the lowest PSNR for this variant")
     args = p.parse_args()
 
     eval_dir = Path(args.eval_dir)

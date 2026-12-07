@@ -1,4 +1,4 @@
-"""NumPy 샘플러가 diffusers 스케줄러와 수치적으로 일치하는지 확인 (PC 에서 실행, torch/diffusers 필요)."""
+"""Checks that the NumPy samplers match the diffusers schedulers numerically (run on the PC; needs torch/diffusers)."""
 import os
 import sys
 
@@ -14,7 +14,7 @@ CFG = dict(beta_start=0.00085, beta_end=0.012, beta_schedule="scaled_linear", nu
 
 
 def fake_model(x, t):
-    # 결정적인 가짜 UNet 출력
+    # deterministic fake UNet output
     return np.tanh(x * 0.7 + 0.001 * t).astype(np.float32)
 
 
@@ -36,7 +36,7 @@ def run_pair(name, ref, steps, pred="epsilon"):
         assert np.allclose(xin, xin_r.numpy(), atol=1e-4), (name, i)
         out = fake_model(xin, int(t))
         x, _ = smp.step(out, i, x, noises[i] if smp.needs_noise(i) else None)
-        # diffusers 쪽에는 동일한 noise 를 주입하기 위해 randn_tensor 를 monkeypatch
+        # monkeypatch randn_tensor to inject the same noise on the diffusers side
         import diffusers.schedulers.scheduling_euler_ancestral_discrete as ea
         import diffusers.schedulers.scheduling_lcm as lc
 
@@ -59,13 +59,13 @@ def main():
             e = run_pair("euler_a", EulerAncestralDiscreteScheduler(**CFG, prediction_type=pred, timestep_spacing="trailing"), steps, pred)
             print(f"euler_a  pred={pred:12s} steps={steps}: max|diff|={e:.2e}")
 
-    # w-embedding: diffusers LatentConsistencyModelPipeline 과 비교
+    # w-embedding: compare with diffusers' LatentConsistencyModelPipeline
     from diffusers import LatentConsistencyModelPipeline
 
     ref = LatentConsistencyModelPipeline.get_guidance_scale_embedding(None, torch.tensor([7.5]), embedding_dim=256)
     mine = guidance_scale_embedding(7.5, 256)
     print("w-embedding max|diff|:", float(np.abs(ref.numpy() - mine).max()))
-    # exp() 의 1-ulp 차이가 w*1000 배로 증폭되므로 1e-3 수준의 차이는 정상
+    # a 1-ulp difference in exp() is amplified by w*1000, so differences around 1e-3 are expected
     assert np.allclose(ref.numpy(), mine, atol=1e-3)
     print("OK")
 

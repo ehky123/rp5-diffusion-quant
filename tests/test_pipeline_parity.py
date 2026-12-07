@@ -1,9 +1,9 @@
-"""ONNX 파이프라인(rp5diff) 과 diffusers(torch) 파이프라인이 같은 이미지를 내는지 확인.
+"""Checks that the ONNX pipeline (rp5diff) and the diffusers (torch) pipeline give the same image.
 
     python tests/test_pipeline_parity.py <diffusers_dir> <exported_onnx_dir> [steps] [guidance] [sampler]
 
-같은 초기 노이즈를 양쪽에 넣고 최종 이미지의 최대 픽셀 차이를 출력한다.
-(lcm 은 step 마다 난수 노이즈를 주입하므로 1 step 일 때만 정확히 비교 가능)
+Feeds the same initial noise to both and prints the maximum pixel difference of the final images.
+(lcm injects random noise at every step, so an exact comparison is possible only with 1 step)
 """
 import inspect
 import os
@@ -40,14 +40,14 @@ def main():
     pipe.set_progress_bar_config(disable=True)
     kwargs = dict(num_inference_steps=steps, guidance_scale=guidance, latents=torch.from_numpy(noise),
                   output_type="np", height=mine.meta["height"], width=mine.meta["width"])
-    if "negative_prompt" in inspect.signature(pipe.__call__).parameters:  # LCM 전용 파이프라인에는 없음
+    if "negative_prompt" in inspect.signature(pipe.__call__).parameters:  # not in the LCM-only pipeline
         kwargs["negative_prompt"] = negative
     out = pipe(prompt, **kwargs)
     img_ref = out.images[0]
     diff = float(np.abs(img_mine - img_ref).max())
     print(f"{os.path.basename(src):12s} sampler={sampler} steps={steps} guidance={guidance}: "
-          f"max pixel diff = {diff:.4f} (0~1 스케일, uint8 양자화 오차 0.002 포함)")
-    assert diff < 0.02, "ONNX 파이프라인과 diffusers 결과가 다릅니다"
+          f"max pixel diff = {diff:.4f} (0-1 scale, includes the 0.002 uint8 rounding error)")
+    assert diff < 0.02, "the ONNX pipeline and diffusers give different results"
 
 
 if __name__ == "__main__":

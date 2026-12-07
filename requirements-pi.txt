@@ -1,8 +1,8 @@
-# Raspberry Pi 5 (추론 / 벤치마크 / 데모) — torch, diffusers 불필요
+# Raspberry Pi 5 (inference / benchmark / demo): no torch or diffusers needed
 onnxruntime
 numpy
 tokenizers
 pillow
 psutil
-# gradio        # app.py 데모를 쓸 때
-# onnx scipy    # 09_analyze_layers.py 를 파이에서 돌릴 때만
+# gradio        # for the app.py demo
+# onnx scipy    # only to run 09_analyze_layers.py on the Pi

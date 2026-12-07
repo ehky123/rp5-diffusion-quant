@@ -1,4 +1,4 @@
-# 평가용 프롬프트 (calibration 에 쓰지 말 것). FID 를 제대로 재려면 COCO 캡션 등으로 수백~수천 개가 필요.
+# Evaluation prompts (do not use them for calibration). A proper FID needs hundreds to thousands of prompts, e.g. COCO captions.
 a photo of an astronaut riding a horse on mars
 a corgi wearing sunglasses on a beach
 a bowl of fruit on a wooden table, still life painting

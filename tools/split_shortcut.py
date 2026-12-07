@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""tools/split_shortcut.py — [PC] skip concat 을 받는 1x1 shortcut conv 를 입력 조각별 Conv 두 개로 쪼갠다.
+"""tools/split_shortcut.py — [PC] splits a 1x1 shortcut conv fed by a skip concat into two Convs, one per input part.
 
-UNet 의 up block 에서 conv_shortcut 은 Concat(깊은 특징 X1, 얕은 특징 X2) 를 입력으로 받는다. 두 조각의 값 범위가
-크게 다르면(sdxs up_blocks.2: ±50 대 ±4) 텐서 하나에 scale 하나를 쓰는 8bit 양자화에서 얕은 쪽이 뭉개진다
-(Q-Diffusion 이 보고한 shortcut 문제). 아래 변환은 FP32 에서는 같은 계산이고, 양자화하면 조각마다 scale 이 따로 잡힌다.
+In the UNet up blocks, conv_shortcut takes Concat(deep features X1, shallow features X2) as input. When the value ranges
+of the two parts differ a lot (sdxs up_blocks.2: ±50 vs ±4), 8-bit quantization with one scale per tensor crushes the
+shallow part (the shortcut problem reported by Q-Diffusion). The rewrite below computes the same thing in FP32, and once
+quantized, each part gets its own scale.
 
     Conv(Concat(X1, X2); W, b)  →  Conv(X1; W[:, :C1], b) + Conv(X2; W[:, C1:])
 
-Concat 은 다른 소비자(norm1 → conv1 경로)가 쓰므로 그대로 둔다. 연산량(MACs)은 변하지 않는다.
+The Concat stays, because another consumer (the norm1 → conv1 path) uses it. The compute (MACs) does not change.
 
     python tools/split_shortcut.py --model-dir models/sdxs                     # → unet/model.split.onnx
     python 03_quantize.py --model-dir models/sdxs --input unet/model.split.onnx --preset full --tag int8-full-split
 
-새 노드 이름: 원래 이름(<모듈 경로>/Conv) 은 X1 쪽이 그대로 쓰고, X2 쪽은 <모듈 경로>/Conv_1, 합은 <모듈 경로>/Add.
+New node names: the X1 part keeps the original name (<module path>/Conv), the X2 part is <module path>/Conv_1, and the sum is <module path>/Add.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 def split_shortcuts(model, pattern: re.Pattern) -> list[dict]:
-    """조건에 맞는 Conv 를 제자리에서 쪼갠다. 바꾼 노드의 기록을 반환."""
+    """Splits the matching Convs in place. Returns a record of the changed nodes."""
     import onnx
     from onnx import helper, numpy_helper
 
@@ -60,7 +61,7 @@ def split_shortcuts(model, pattern: re.Pattern) -> list[dict]:
         g.initializer.append(numpy_helper.from_array(np.ascontiguousarray(W[:, c1:]), wb))
         out = node.output[0]
         ya, yb = out + "__a", out + "__b"
-        node.input[0], node.input[1] = x1, wa          # 원래 노드 = X1 쪽 (bias 포함)
+        node.input[0], node.input[1] = x1, wa          # the original node = the X1 part (keeps the bias)
         node.output[0] = ya
         conv_b = helper.make_node("Conv", [x2, wb], [yb], name=f"{scope}/Conv_1", **attrs)
         add = helper.make_node("Add", [ya, yb], [out], name=f"{scope}/Add")
@@ -82,10 +83,10 @@ def split_shortcuts(model, pattern: re.Pattern) -> list[dict]:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-dir", required=True)
-    p.add_argument("--input", help="입력 ONNX (model-dir 기준). 기본: meta.json 의 unet")
-    p.add_argument("--output", help="출력 ONNX (model-dir 기준). 기본: <입력 폴더>/model.split.onnx")
-    p.add_argument("--regex", default=r"conv_shortcut/Conv$", help="쪼갤 Conv 의 노드 이름 정규식")
-    p.add_argument("--check-samples", type=int, default=4, help="FP32 출력이 같은지 볼 calibration 샘플 수 (0 = 생략)")
+    p.add_argument("--input", help="input ONNX (relative to model-dir). Default: the unet in meta.json")
+    p.add_argument("--output", help="output ONNX (relative to model-dir). Default: <input folder>/model.split.onnx")
+    p.add_argument("--regex", default=r"conv_shortcut/Conv$", help="regex for the node names of the Convs to split")
+    p.add_argument("--check-samples", type=int, default=4, help="number of calibration samples used to check that the FP32 output is unchanged (0 = skip)")
     args = p.parse_args()
 
     import onnx
@@ -100,17 +101,17 @@ def main() -> None:
     model = onnx.load(str(src))
     done = split_shortcuts(model, re.compile(args.regex))
     if not done:
-        raise SystemExit("쪼갤 노드가 없습니다 (정규식, Concat 입력 여부 확인).")
+        raise SystemExit("No nodes to split (check the regex and whether the input is a Concat).")
     for d in done:
         print(f"  {d['node']:<46} {d['c1']:>5} + {d['c2']:<5} → {d['out_channels']}   ({d['x1']} | {d['x2']})")
     save_onnx(model, dst)
     dst.with_suffix(".json").write_text(json.dumps(
         {"source": str(src), "output": str(dst), "regex": args.regex, "split": done}, indent=2), encoding="utf-8")
-    print(f"저장: {dst}  ({len(done)} 개 노드를 쪼갬)")
+    print(f"saved: {dst}  ({len(done)} nodes split)")
     if args.check_samples:
         files = calib_files(model_dir / "calib", "unet")[: args.check_samples]
         cmp = compare(run_on_files(src, files), run_on_files(dst, files))
-        print(f"FP32 동등성 ({len(files)} 샘플): SQNR {cmp['sqnr_db']:.1f} dB, 상대오차 {cmp['rel_l2']:.2e}")
+        print(f"FP32 equivalence ({len(files)} samples): SQNR {cmp['sqnr_db']:.1f} dB, relative error {cmp['rel_l2']:.2e}")
 
 
 if __name__ == "__main__":

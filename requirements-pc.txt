@@ -1,14 +1,14 @@
-# PC (export / calibration / 양자화 / 평가)
+# PC (export / calibration / quantization / evaluation)
 torch
 diffusers
 transformers
-peft            # LoRA 병합 (sd15-lcm 프리셋)
+peft            # LoRA merging (sd15-lcm preset)
 onnx
-onnxruntime     # calibration 캐시 기능 때문에 최신 버전 권장
-onnxscript      # torch 의 dynamo ONNX exporter 가 사용
+onnxruntime     # a recent version is recommended, for the calibration cache
+onnxscript      # used by torch's dynamo ONNX exporter
 numpy
 pillow
 psutil
 tokenizers
-scipy           # (선택) 09_analyze_layers.py 의 비음수 최소제곱
-# torchmetrics[image]   # (선택) 07_evaluate.py --fid
+scipy           # (optional) non-negative least squares in 09_analyze_layers.py
+# torchmetrics[image]   # (optional) 07_evaluate.py --fid

@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""02_collect_calib.py — [PC] FP32 ONNX 파이프라인을 실제로 돌려 calibration 입력을 수집
+"""02_collect_calib.py — [PC] runs the FP32 ONNX pipeline for real to collect calibration inputs
 
-정적 양자화(PTQ)는 "실제 추론에서 각 층에 들어오는 값의 범위"가 필요하다. Diffusion UNet 은
-timestep 마다 활성값 분포가 달라지므로, 실제 사용할 sampler/step 수 그대로 돌리면서
-모든 step 의 UNet 입력을 저장한다. (텍스트 인코더·VAE 디코더 입력도 함께 저장)
+Static quantization (PTQ) needs "the range of the values that reach each layer in real inference". The
+activation distribution of a diffusion UNet changes with the timestep, so the pipeline is run with the
+sampler and step count that will actually be used, and the UNet inputs of every step are saved.
+(The text encoder and VAE decoder inputs are saved too.)
 
     python 02_collect_calib.py --model-dir models/tiny-sd-lcm --prompts prompts/calib.txt
 
-출력: <model-dir>/calib/{unet,text_encoder,vae_decoder}/NNNNN.npz
-주의: 반드시 평가용(prompts/eval.txt)과 다른 프롬프트를 쓸 것.
+Output: <model-dir>/calib/{unet,text_encoder,vae_decoder}/NNNNN.npz
+Note: always use prompts different from the evaluation prompts (prompts/eval.txt).
 
-ControlNet 용 (--control): 프롬프트마다 FP32 로 그림을 한 장 만들고, 그 그림의 윤곽선을 조건 이미지로 써서
-controlnet 과 unet_ctrl 의 입력을 저장한다. 프롬프트 틀(style)과 conditioning scale 을 번갈아 쓴다.
+For ControlNet (--control): for each prompt, makes one picture in FP32, uses its outlines as the condition
+image, and saves the inputs of controlnet and unet_ctrl. Prompt templates (style) and conditioning scales alternate.
 
     python 02_collect_calib.py --model-dir models/sdxs --control
-    출력: <model-dir>/calib_ctrl/{controlnet,unet_ctrl}/NNNNN.npz
+    Output: <model-dir>/calib_ctrl/{controlnet,unet_ctrl}/NNNNN.npz
 """
 from __future__ import annotations
 
@@ -73,22 +74,22 @@ def collect_control(args) -> None:
         pipe.on_unet_input, pipe.on_controlnet_input = saver("unet_ctrl"), saver("controlnet")
         pipe(gen.apply_style(prompt, style), steps=args.steps, guidance_scale=args.guidance, sampler=args.sampler,
              seed=args.seed + 5000 + i, control=edges, control_scale=scale, decode=False)
-        print(f"[{i + 1}/{len(prompts)}] 윤곽선 {100 * (edges > 0).mean():.1f} %  style={style} scale={scale}  "
+        print(f"[{i + 1}/{len(prompts)}] outlines {100 * (edges > 0).mean():.1f} %  style={style} scale={scale}  "
               f"({time.time() - t0:.0f}s)  {prompt[:50]}", flush=True)
-    print(f"완료: controlnet 입력 {counter['controlnet']} 개, unet_ctrl 입력 {counter['unet_ctrl']} 개 → {out}")
+    print(f"done: {counter['controlnet']} controlnet inputs, {counter['unet_ctrl']} unet_ctrl inputs -> {out}")
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     gen.add_pipeline_args(p)
     p.add_argument("--prompts", default=str(Path(__file__).resolve().parent / "prompts" / "calib.txt"))
-    p.add_argument("--num-prompts", type=int, default=0, help="앞에서부터 N 개만 사용 (0=전부)")
+    p.add_argument("--num-prompts", type=int, default=0, help="use only the first N prompts (0 = all)")
     p.add_argument("--steps", type=int)
     p.add_argument("--guidance", type=float)
     p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"])
-    p.add_argument("--seed", type=int, default=1000, help="프롬프트 i 는 seed+i 사용")
-    p.add_argument("--out", help="기본: <model-dir>/calib (--control 이면 <model-dir>/calib_ctrl)")
-    p.add_argument("--control", action="store_true", help="ControlNet 경로(controlnet, unet_ctrl)의 입력을 수집")
+    p.add_argument("--seed", type=int, default=1000, help="prompt i uses seed+i")
+    p.add_argument("--out", help="default: <model-dir>/calib (<model-dir>/calib_ctrl with --control)")
+    p.add_argument("--control", action="store_true", help="collect the inputs of the ControlNet path (controlnet, unet_ctrl)")
     p.add_argument("--control-scales", type=float, nargs="+", default=[0.6, 0.8, 1.0])
     p.add_argument("--control-styles", nargs="+", default=["none", "ghibli", "anime", "watercolor"])
     args = p.parse_args()
@@ -125,13 +126,13 @@ def main() -> None:
         lat = res.latents
         th, tw = vae_in.shape[2], vae_in.shape[3]
         if isinstance(th, int) and isinstance(tw, int) and (th < lat.shape[2] or tw < lat.shape[3]):
-            lat = lat[:, :, :th, :tw]  # 타일 디코더용: 좌상단 타일 하나만 저장
+            lat = lat[:, :, :th, :tw]  # for a tiled decoder: save only the top-left tile
         np.savez(dirs["vae_decoder"] / f"{i:05d}.npz", **{vae_in.name: lat.astype(np.float32)})
-        print(f"[{i + 1}/{len(prompts)}] unet 샘플 누적 {counter['unet']}  ({time.time() - t0:.0f}s)  {prompt[:60]}",
+        print(f"[{i + 1}/{len(prompts)}] unet samples so far {counter['unet']}  ({time.time() - t0:.0f}s)  {prompt[:60]}",
               flush=True)
     cfg = res.timings["config"]
-    print(f"완료: UNet 입력 {counter['unet']} 개, 프롬프트 {len(prompts)} 개 → {out}")
-    print(f"설정: sampler={cfg['sampler']} steps={cfg['steps']} guidance={cfg['guidance_scale']}")
+    print(f"done: {counter['unet']} UNet inputs, {len(prompts)} prompts -> {out}")
+    print(f"settings: sampler={cfg['sampler']} steps={cfg['steps']} guidance={cfg['guidance_scale']}")
 
 
 if __name__ == "__main__":

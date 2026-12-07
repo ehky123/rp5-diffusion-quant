@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# [RP5, 메모리 2GB] 발표용 그림: 서로 다른 프롬프트로 INT8 그림을 여러 장 만든다.
-#   - UNet 은 주 설정(int8-mixed-xup2sc), 텍스트 인코더와 디코더는 FP32 다.
-#     --low-mem --no-arena 로 모델을 하나씩만 올려 메모리를 낮춘다.
-#   - 프롬프트는 prompts/eval.txt 의 것을 그대로 쓴다. 번호(0~23)와 seed 가 서버 평가의 그림 번호와 같아서
-#     서버의 FP32 그림(eval/sdxs_split/fp32/NNNN_S.png)과 나란히 놓을 수 있다.
-#   - 그림마다 칩 온도가 COOL_C 이하로 내려올 때까지 기다린다. 한 장이 실패해도 다음으로 넘어간다.
+# [RP5, 2 GB RAM] pictures for the presentation: makes several INT8 pictures from different prompts.
+#   - the UNet uses the main setting (int8-mixed-xup2sc); the text encoder and the decoder are FP32.
+#     --low-mem --no-arena loads one model at a time to keep memory low.
+#   - the prompts are those of prompts/eval.txt. The numbers (0-23) and seeds match the picture numbers of the
+#     server evaluation, so the pictures can be set next to the server's FP32 pictures (eval/sdxs_split/fp32/NNNN_S.png).
+#   - before each picture, waits until the chip temperature drops to COOL_C or below. If one picture fails, it moves on.
 #
 #   bash bundle/pi_gallery.sh 2>&1 | tee gallery_log.txt
-#   IDX="0 2 3 4" bash bundle/pi_gallery.sh     # 다른 프롬프트를 고를 때 (기본 8개)
-#   SEED=1 bash bundle/pi_gallery.sh            # 같은 프롬프트의 다른 그림
+#   IDX="0 2 3 4" bash bundle/pi_gallery.sh     # to pick other prompts (default: 8 of them)
+#   SEED=1 bash bundle/pi_gallery.sh            # other pictures for the same prompts
 cd "$(dirname "$0")/.."
 M=models/sdxs
 OUT=${OUT:-gallery}
 IDX=${IDX:-"1 5 6 7 8 9 12 14"}
 SEED=${SEED:-0}
 UNET=${UNET:-unet/model.int8-mixed-xup2sc.onnx}
-COOL_C=${COOL_C:-65}          # 이 온도(°C) 이하에서 다음 그림을 시작한다
-COOL_MAX_S=${COOL_MAX_S:-300} # 이만큼 기다려도 안 식으면 그냥 진행한다(초)
+COOL_C=${COOL_C:-65}          # start the next picture at or below this temperature (°C)
+COOL_MAX_S=${COOL_MAX_S:-300} # if it has not cooled down after this long (s), go on anyway
 
 temp() { vcgencmd measure_temp 2>/dev/null | sed -E 's/[^0-9.]//g'; }
 
@@ -32,7 +32,7 @@ wait_cool() {
   done
 }
 
-# 주석(#)과 빈 줄을 뺀 프롬프트 목록. 0번이 첫 프롬프트다
+# list of prompts without comments (#) and blank lines. Number 0 is the first prompt
 mapfile -t PROMPTS < <(grep -v '^[[:space:]]*#' prompts/eval.txt | grep -v '^[[:space:]]*$')
 mkdir -p "$OUT"
 ok=0; fail=0

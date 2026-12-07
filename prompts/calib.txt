@@ -1,4 +1,4 @@
-# calibration 용 프롬프트 (평가용 prompts/eval.txt 와 겹치지 않게 유지)
+# Calibration prompts (keep them disjoint from the evaluation prompts in prompts/eval.txt)
 a photo of a golden retriever puppy sitting on green grass
 a red sports car parked on a city street at night, neon lights
 a bowl of ramen with egg and green onions, food photography

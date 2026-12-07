@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rp5diff.pipeline import OnnxTxt2Img  # noqa: E402
 from rp5diff.sysmon import peak_rss_mb  # noqa: E402
 
-# 프롬프트 틀. {p} 자리에 사용자가 쓴 내용이 들어간다 (SDXS 데모의 style template 과 같은 방식)
+# Prompt templates. {p} is replaced by what the user typed (the same approach as the style templates of the SDXS demo)
 STYLES = {
     "none": "{p}",
     "ghibli": "anime artwork {p} . studio ghibli style, anime style, key visual, vibrant, highly detailed",

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """03_quantize.py — [PC] ONNX Post-Training Quantization
 
-지원하는 것
-  --mode static   : calibration 기반 INT8 (QDQ 포맷). 파이에서 QLinearConv/QLinearMatMul 정수 커널로 실행됨
-  --mode dynamic  : 가중치만 INT8, 활성값 범위는 실행 시 계산 (텍스트 인코더에 무난)
-  --preset        : full(전부) | mixed(attention 곱·timestep 임베딩·입출력 conv 는 FP32) | conservative
-  --sensitivity   : 04_sensitivity.py 결과에서 가장 민감한 그룹 K 개를 추가로 FP32 로 남김
-  --weight-bits 4 : W4A8 "시뮬레이션" — 가중치를 4bit 격자로 맞춘 뒤 INT8 로 실행
-                    (품질 영향 측정용. 파일 크기는 INT8 과 같고, 이론적 크기는 json 에 기록)
+What it supports
+  --mode static   : calibration-based INT8 (QDQ format). Runs on the Pi with the QLinearConv/QLinearMatMul integer kernels
+  --mode dynamic  : INT8 weights only; activation ranges are computed at run time (a reasonable choice for the text encoder)
+  --preset        : full (everything) | mixed (attention products, timestep embedding and input/output convs stay FP32) | conservative
+  --sensitivity   : also keeps in FP32 the K most sensitive groups from the 04_sensitivity.py result
+  --weight-bits 4 : W4A8 "simulation": the weights are snapped to a 4-bit grid, then run as INT8
+                    (to measure the quality impact; the file size stays that of INT8 and the theoretical size goes into the json)
 
-예)
+Examples:
     python 03_quantize.py --model-dir models/tiny-sd-lcm                       # UNet, static, mixed
     python 03_quantize.py --model-dir models/tiny-sd-lcm --preset full --tag int8-full
     python 03_quantize.py --model-dir models/tiny-sd-lcm --sensitivity models/tiny-sd-lcm/unet/sensitivity.kind.json --exclude-top-k 2
@@ -17,7 +17,7 @@
     python 03_quantize.py --model-dir models/tiny-sd-lcm --component text_encoder --mode dynamic
     python 03_quantize.py --model-dir models/tiny-sd-lcm --component taesd_decoder --preset full
 
-출력: <component>/model.<tag>.onnx  +  model.<tag>.json (설정·크기·SQNR 기록 → 보고서 표에 사용)
+Output: <component>/model.<tag>.onnx  +  model.<tag>.json (settings, size and SQNR → used for the report tables)
 """
 from __future__ import annotations
 
@@ -34,31 +34,31 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-dir", required=True)
     p.add_argument("--component", default="unet", choices=["unet", "text_encoder", "vae_decoder", "taesd_decoder", "controlnet", "unet_ctrl"])
-    p.add_argument("--input", help="입력 ONNX (model-dir 기준 상대경로). 기본: meta.json 의 해당 컴포넌트")
+    p.add_argument("--input", help="input ONNX (path relative to model-dir). Default: the component's file in meta.json")
     p.add_argument("--mode", default="static", choices=["static", "dynamic"])
     p.add_argument("--preset", default="mixed", choices=["full", "mixed", "conservative"])
-    p.add_argument("--op-types", nargs="+", default=["Conv", "MatMul", "Gemm"], help="양자화할 연산 종류")
-    p.add_argument("--exclude-kinds", nargs="*", default=[], help="추가로 FP32 로 남길 kind (예: attn_self attn_ff)")
-    p.add_argument("--exclude-regex", nargs="*", default=[], help="노드 이름 정규식으로 제외 (예: 'up_blocks\\.3')")
-    p.add_argument("--sensitivity", help="04_sensitivity.py 가 만든 json")
-    p.add_argument("--exclude-top-k", type=int, default=0, help="민감도 상위 K 개 그룹을 FP32 로 유지")
-    p.add_argument("--exclude-sqnr-below", type=float, help="단독 양자화 SQNR 이 이 값(dB) 미만인 그룹을 FP32 로 유지")
-    p.add_argument("--calib-dir", help="기본: <model-dir>/calib")
-    p.add_argument("--calib-samples", type=int, default=64, help="0 = 전부")
-    p.add_argument("--eval-samples", type=int, default=8, help="SQNR 측정용 (calibration 에서 제외)")
+    p.add_argument("--op-types", nargs="+", default=["Conv", "MatMul", "Gemm"], help="op types to quantize")
+    p.add_argument("--exclude-kinds", nargs="*", default=[], help="extra kinds to keep in FP32 (e.g. attn_self attn_ff)")
+    p.add_argument("--exclude-regex", nargs="*", default=[], help="exclude nodes whose names match these regexes (e.g. 'up_blocks\\.3')")
+    p.add_argument("--sensitivity", help="json written by 04_sensitivity.py")
+    p.add_argument("--exclude-top-k", type=int, default=0, help="keep the K most sensitive groups in FP32")
+    p.add_argument("--exclude-sqnr-below", type=float, help="keep in FP32 the groups whose SQNR, quantized alone, is below this value (dB)")
+    p.add_argument("--calib-dir", help="default: <model-dir>/calib")
+    p.add_argument("--calib-samples", type=int, default=64, help="0 = all")
+    p.add_argument("--eval-samples", type=int, default=8, help="samples for measuring SQNR (left out of calibration)")
     p.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile", "entropy"],
-                   help="percentile/entropy 는 큰 UNet 에서 메모리를 많이 쓴다 (샘플 수를 줄일 것)")
+                   help="percentile/entropy use a lot of memory on a large UNet (use fewer samples)")
     p.add_argument("--percentile", type=float, default=99.999)
     p.add_argument("--act-type", default="qint8", choices=["qint8", "quint8"],
-                   help="활성값 타입. ORT 는 ARM 에 qint8 을 권장. 파이에서 quint8 과 속도 비교해 볼 것")
+                   help="activation type. ORT recommends qint8 on ARM; compare the speed with quint8 on the Pi")
     p.add_argument("--weight-type", default="qint8", choices=["qint8", "quint8"])
-    p.add_argument("--no-per-channel", action="store_true", help="Conv 가중치 per-channel 양자화 끄기")
-    p.add_argument("--reduce-range", action="store_true", help="7bit 가중치 (VNNI 없는 x86 의 포화 문제 회피용)")
+    p.add_argument("--no-per-channel", action="store_true", help="turn off per-channel quantization of Conv weights")
+    p.add_argument("--reduce-range", action="store_true", help="7-bit weights (avoids the saturation problem on x86 without VNNI)")
     p.add_argument("--weight-bits", type=int, default=8, choices=[8, 4])
     p.add_argument("--w4-clip", default="mse", choices=["mse", "minmax"])
-    p.add_argument("--w4-keep8-kinds", nargs="*", default=[], help="W4 에서 8bit 로 남길 kind")
+    p.add_argument("--w4-keep8-kinds", nargs="*", default=[], help="kinds to keep at 8 bits with W4")
     p.add_argument("--no-preprocess", action="store_true")
-    p.add_argument("--tag", help="출력 이름 model.<tag>.onnx (기본: 설정에서 자동 생성)")
+    p.add_argument("--tag", help="output name model.<tag>.onnx (default: generated from the settings)")
     return p.parse_args()
 
 
@@ -74,11 +74,11 @@ def main() -> None:
     meta = json.loads((model_dir / "meta.json").read_text(encoding="utf-8"))
     comp = args.component
     if comp not in meta["components"] and not args.input:
-        raise SystemExit(f"meta.json 에 '{comp}' 가 없습니다. (export 시 포함했는지 확인)")
+        raise SystemExit(f"'{comp}' is not in meta.json. (Check that it was included in the export.)")
     src = model_dir / (args.input or meta["components"][comp])
     op_types = tuple(args.op_types)
 
-    print(f"[1/4] 전처리: {src}")
+    print(f"[1/4] preprocessing: {src}")
     pre = src if args.no_preprocess else preprocess(src)
 
     exclude, quantized, summary = select_exclusions(
@@ -87,8 +87,8 @@ def main() -> None:
     macs = estimate_macs(pre)
     total_macs = sum(macs.values()) or 1.0
     q_macs = sum(macs.get(n, 0.0) for n in quantized) / total_macs
-    print(f"[2/4] 양자화 대상 {len(quantized)}/{summary['n_quantizable']} 노드 "
-          f"(Conv/MatMul/Gemm 연산량의 {100 * q_macs:.1f}%), FP32 유지: {summary['excluded_by_kind'] or '없음'}")
+    print(f"[2/4] quantizing {len(quantized)}/{summary['n_quantizable']} nodes "
+          f"({100 * q_macs:.1f}% of the Conv/MatMul/Gemm compute), kept in FP32: {summary['excluded_by_kind'] or 'none'}")
 
     if args.tag:
         tag = args.tag
@@ -107,7 +107,7 @@ def main() -> None:
     t0 = time.time()
     w4_stats, w4_nodes = None, set()
     if args.mode == "dynamic":
-        print(f"[3/4] 동적 양자화 → {dst.name}")
+        print(f"[3/4] dynamic quantization -> {dst.name}")
         dynamic_quantize(pre, dst, exclude=exclude, op_types=op_types, weight_type=args.weight_type)
     else:
         work = pre
@@ -116,9 +116,9 @@ def main() -> None:
             w4_nodes = {n for n in quantized if kinds.get(n) not in set(args.w4_keep8_kinds)}
             work = src.with_name("model.pre.w4.onnx")
             w4_stats = fake_quant_weights(pre, work, w4_nodes, bits=4, clip=args.w4_clip)
-            print(f"      W4 fake-quant: {w4_stats['tensors']} 텐서, {w4_stats['params_m']}M 파라미터, "
-                  f"가중치 SQNR {w4_stats['weight_sqnr_db']} dB")
-        print(f"[3/4] 정적 양자화 (calibration {len(calib)} 샘플, {args.calib_method}) → {dst.name}")
+            print(f"      W4 fake-quant: {w4_stats['tensors']} tensors, {w4_stats['params_m']}M parameters, "
+                  f"weight SQNR {w4_stats['weight_sqnr_db']} dB")
+        print(f"[3/4] static quantization (calibration {len(calib)} samples, {args.calib_method}) -> {dst.name}")
         static_quantize(work, dst, calib, exclude=exclude, op_types=op_types, act_type=args.act_type,
                         weight_type=args.weight_type, per_channel=not args.no_per_channel,
                         reduce_range=args.reduce_range, calib_method=args.calib_method,
@@ -129,7 +129,7 @@ def main() -> None:
                     f.unlink()
     elapsed = time.time() - t0
 
-    print(f"[4/4] 검증: 미사용 샘플 {len(ev)} 개로 FP32 출력과 비교")
+    print(f"[4/4] check: comparing with the FP32 output on {len(ev)} held-out samples")
     cmp = compare(run_on_files(pre, ev), run_on_files(dst, ev))
     sizes = effective_size_mb(pre, set(quantized), w4_nodes)
     record = {
@@ -147,15 +147,15 @@ def main() -> None:
     dst.with_suffix(".json").write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
     s = record["size"]
     print(f"\n  {comp}: {s['fp32_file_mb']} MB → {s['quant_file_mb']} MB"
-          + (f" (W4 이론값 {s['theoretical_weight_mb']} MB)" if args.weight_bits == 4 else "")
-          + f" | SQNR {cmp['sqnr_db']:.2f} dB, 상대오차 {cmp['rel_l2']:.4f}, cos {cmp['cosine']:.5f} | {elapsed:.0f}s")
+          + (f" (W4 theoretical {s['theoretical_weight_mb']} MB)" if args.weight_bits == 4 else "")
+          + f" | SQNR {cmp['sqnr_db']:.2f} dB, relative error {cmp['rel_l2']:.4f}, cos {cmp['cosine']:.5f} | {elapsed:.0f}s")
     rel = dst.relative_to(model_dir)
     flag = {"unet": "--unet", "text_encoder": "--text-encoder", "controlnet": "--controlnet",
             "unet_ctrl": "--unet-ctrl"}.get(comp, "--vae-decoder")
-    print(f"  사용: python 05_generate.py --model-dir {model_dir} {flag} {rel} --prompt \"...\"")
+    print(f"  usage: python 05_generate.py --model-dir {model_dir} {flag} {rel} --prompt \"...\"")
     if cmp["sqnr_db"] < 10:
-        print("  [주의] SQNR 이 10 dB 미만입니다. 이미지가 크게 망가질 가능성이 높습니다 "
-              "(--preset mixed/conservative 또는 --sensitivity 사용을 권장).")
+        print("  [warning] SQNR is below 10 dB. The images are likely to be badly damaged "
+              "(--preset mixed/conservative or --sensitivity is recommended).")
 
 
 if __name__ == "__main__":

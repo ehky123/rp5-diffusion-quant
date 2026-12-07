@@ -1,10 +1,10 @@
-"""few-step 샘플러의 NumPy 구현 (라즈베리파이에서 torch 없이 돌리기 위함).
+"""NumPy implementations of the few-step samplers (to run on the Raspberry Pi without torch).
 
-- LCMSampler   : LCM / LCM-LoRA 계열 (4~8 step)
-- EulerSampler : SD-Turbo / SDXS (1~4 step, trailing spacing) 및 일반 SD 베이스라인(20 step + CFG)
+- LCMSampler   : LCM / LCM-LoRA family (4-8 steps)
+- EulerSampler : SD-Turbo / SDXS (1-4 steps, trailing spacing) and the plain SD baselines (20 steps + CFG)
 
-수식은 diffusers 의 LCMScheduler / EulerDiscreteScheduler / EulerAncestralDiscreteScheduler 와
-동일하며, tests/test_schedulers.py 에서 수치적으로 일치함을 확인한다.
+The formulas are the same as in diffusers' LCMScheduler / EulerDiscreteScheduler /
+EulerAncestralDiscreteScheduler; tests/test_schedulers.py checks that the numbers match.
 """
 from __future__ import annotations
 
@@ -16,18 +16,18 @@ def make_alphas_cumprod(cfg: dict) -> np.ndarray:
     b0 = float(cfg.get("beta_start", 0.00085))
     b1 = float(cfg.get("beta_end", 0.012))
     kind = cfg.get("beta_schedule", "scaled_linear")
-    # diffusers 와 동일하게 float32 로 계산
+    # computed in float32, as in diffusers
     if kind == "scaled_linear":
         betas = np.linspace(b0**0.5, b1**0.5, n, dtype=np.float32) ** 2
     elif kind == "linear":
         betas = np.linspace(b0, b1, n, dtype=np.float32)
     else:
-        raise ValueError(f"지원하지 않는 beta_schedule: {kind}")
+        raise ValueError(f"unsupported beta_schedule: {kind}")
     return np.cumprod(1.0 - betas, axis=0).astype(np.float64)
 
 
 class LCMSampler:
-    """Latent Consistency Model 멀티스텝 샘플러."""
+    """Multi-step sampler for Latent Consistency Models."""
 
     name = "lcm"
     init_noise_sigma = 1.0
@@ -44,7 +44,7 @@ class LCMSampler:
     def set_timesteps(self, steps: int) -> np.ndarray:
         orig = self.original_inference_steps
         if steps > orig:
-            raise ValueError(f"steps({steps}) 는 original_inference_steps({orig}) 이하여야 합니다.")
+            raise ValueError(f"steps ({steps}) must not exceed original_inference_steps ({orig}).")
         k = self.num_train_timesteps // orig
         origin = (np.arange(1, orig + 1) * k - 1)[::-1]  # 999, 979, ..., 19
         idx = np.floor(np.linspace(0, len(origin), num=steps, endpoint=False)).astype(np.int64)
@@ -84,7 +84,7 @@ class LCMSampler:
             prev = denoised
         else:
             if noise is None:
-                raise ValueError("마지막 step 이 아니면 noise 가 필요합니다.")
+                raise ValueError("noise is required except at the last step.")
             prev = np.sqrt(a_prev) * denoised + np.sqrt(b_prev) * noise
         return prev.astype(np.float32), denoised.astype(np.float32)
 
@@ -92,8 +92,8 @@ class LCMSampler:
 class EulerSampler:
     """Euler / Euler-ancestral (timestep_spacing='trailing').
 
-    - 1 step 에서는 x0 예측을 그대로 반환하므로 SD-Turbo / SDXS 의 1-step 추론과 동일하다.
-    - ancestral=True 이면 step 마다 노이즈를 다시 주입한다(Turbo 2~4 step 에 권장).
+    - With 1 step it returns the x0 prediction as is, which matches the 1-step inference of SD-Turbo / SDXS.
+    - With ancestral=True, noise is injected again at every step (recommended for Turbo with 2-4 steps).
     """
 
     def __init__(self, cfg: dict, ancestral: bool = False):
@@ -114,7 +114,7 @@ class EulerSampler:
         sig = np.interp(ts, np.arange(n), all_sigmas)
         self.sigmas = np.concatenate([sig, [0.0]])
         self.timesteps = ts.astype(np.int64)
-        self.init_noise_sigma = float(self.sigmas.max())  # trailing spacing 기준
+        self.init_noise_sigma = float(self.sigmas.max())  # for trailing spacing
         return self.timesteps
 
     def scale_model_input(self, x: np.ndarray, i: int) -> np.ndarray:
@@ -141,7 +141,7 @@ class EulerSampler:
             prev = x + d * (s_down - s)
             if s_up > 0:
                 if noise is None:
-                    raise ValueError("euler_a 는 중간 step 에 noise 가 필요합니다.")
+                    raise ValueError("euler_a needs noise at the intermediate steps.")
                 prev = prev + noise * s_up
         else:
             prev = x + d * (s_next - s)
@@ -156,13 +156,13 @@ def make_sampler(name: str, cfg: dict):
         return EulerSampler(cfg, ancestral=False)
     if name in ("euler_a", "euler-a", "euler_ancestral"):
         return EulerSampler(cfg, ancestral=True)
-    raise ValueError(f"지원하지 않는 sampler: {name} (lcm | euler | euler_a)")
+    raise ValueError(f"unsupported sampler: {name} (lcm | euler | euler_a)")
 
 
 def guidance_scale_embedding(w: float, dim: int) -> np.ndarray:
-    """LCM 정식 증류 모델(time_cond_proj_dim 이 있는 UNet)의 w-embedding. w = guidance_scale - 1.
+    """w-embedding of the official LCM distilled models (UNets with time_cond_proj_dim). w = guidance_scale - 1.
 
-    diffusers 와 같은 값이 나오도록 일부러 float32 로 계산한다(큰 각도의 sin/cos 라 정밀도에 민감).
+    Computed in float32 on purpose to give the same values as diffusers (sin/cos of large angles are sensitive to precision).
     """
     w = np.array([w], dtype=np.float32) * np.float32(1000.0)
     half = dim // 2

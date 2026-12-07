@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""07_evaluate.py — [PC] 양자화 전후 품질 비교 (같은 프롬프트·seed 로 생성)
+"""07_evaluate.py — [PC] quality before vs after quantization (generated with the same prompts and seeds)
 
     python 07_evaluate.py --model-dir models/tiny-sd-lcm --prompts prompts/eval.txt --seeds 2 \
         --variants fp32=unet/model.onnx int8-mixed=unet/model.int8-mixed.onnx int8-full=unet/model.int8-full.onnx \
                    int8-taesd=unet/model.int8-mixed.onnx@taesd_decoder \
         --clip --out eval/tiny-sd-lcm
 
-  variant 형식: 이름=UNet경로[@VAE디코더경로][#텍스트인코더경로]   (첫 번째가 기준)
-    예) te-int8=unet/model.onnx#text_encoder/model.dyn-int8.onnx
-  지표
-    PSNR      : 기준 variant 이미지와의 픽셀 차이 (같은 seed → 같은 노이즈이므로 1:1 비교가 성립)
-    --clip    : CLIP score (프롬프트-이미지 정합). transformers + torch 필요, 모델 자동 다운로드
-    --fid     : FID (기준 variant 이미지 집합 또는 --real-dir 대비). torchmetrics[image] 필요.
-                이미지가 수백 장 미만이면 값이 불안정하므로 참고용으로만 볼 것.
-  그리고 variant 를 나란히 놓은 grid.png 를 저장한다 (보고서 그림).
+  variant format: name=UNet_path[@VAE_decoder_path][#text_encoder_path]   (the first one is the reference)
+    e.g. te-int8=unet/model.onnx#text_encoder/model.dyn-int8.onnx
+  Metrics
+    PSNR      : pixel difference from the reference variant's image (same seed → same noise, so a 1:1 comparison holds)
+    --clip    : CLIP score (prompt-image agreement). Needs transformers + torch; the model is downloaded automatically
+    --fid     : FID (against the reference variant's images or --real-dir). Needs torchmetrics[image].
+                With fewer than a few hundred images the value is unstable; use it for reference only.
+  It also saves grid.png with the variants side by side (a figure for the report).
 
-  ※ PSNR/그리드 경로는 테스트했고, --clip / --fid 는 표준 API 대로 작성했지만 작성 환경에서 실행해 보지 못했다.
+  Note: the PSNR/grid path and --clip have been run; --fid follows the standard API but has not been run yet.
 """
 from __future__ import annotations
 
@@ -101,21 +101,21 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-dir", required=True)
     p.add_argument("--variants", nargs="+", required=True,
-                   help="이름=UNet경로[@VAE경로][#텍스트인코더경로] ... (첫 번째가 기준)")
+                   help="name=UNet_path[@VAE_path][#text_encoder_path] ... (the first one is the reference)")
     p.add_argument("--prompts", default=str(Path(__file__).resolve().parent / "prompts" / "eval.txt"))
     p.add_argument("--num-prompts", type=int, default=0)
-    p.add_argument("--seeds", type=int, default=1, help="프롬프트당 seed 개수")
+    p.add_argument("--seeds", type=int, default=1, help="number of seeds per prompt")
     p.add_argument("--steps", type=int)
     p.add_argument("--guidance", type=float)
     p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"])
-    p.add_argument("--text-encoder", help="variant 에 # 로 지정하지 않았을 때 쓸 텍스트 인코더")
-    p.add_argument("--vae-decoder", help="variant 에 @ 로 지정하지 않았을 때 쓸 디코더")
+    p.add_argument("--text-encoder", help="text encoder to use when a variant does not give one after #")
+    p.add_argument("--vae-decoder", help="decoder to use when a variant does not give one after @")
     p.add_argument("--threads", type=int)
     p.add_argument("--out", default="eval")
     p.add_argument("--clip", action="store_true")
     p.add_argument("--clip-model", default="openai/clip-vit-base-patch16")
     p.add_argument("--fid", action="store_true")
-    p.add_argument("--real-dir", help="FID 기준으로 쓸 실제 이미지 폴더 (없으면 기준 variant 의 생성 이미지)")
+    p.add_argument("--real-dir", help="folder of real images for the FID reference (default: the images of the reference variant)")
     p.add_argument("--grid-rows", type=int, default=6)
     args = p.parse_args()
 
@@ -131,28 +131,28 @@ def main() -> None:
         rest, _, te = rest.partition("#")
         unet, _, vae = rest.partition("@")
         if not name or not unet:
-            raise SystemExit(f"variant 형식 오류: {spec}  (이름=UNet경로[@VAE경로][#텍스트인코더경로])")
+            raise SystemExit(f"bad variant format: {spec}  (name=UNet_path[@VAE_path][#text_encoder_path])")
         variants.append((name, unet, vae or args.vae_decoder, te or args.text_encoder))
     names = [v[0] for v in variants]
     jobs = [(i, s) for i in range(len(prompts)) for s in range(args.seeds)]
 
-    # 1) 생성 (이미 있는 이미지는 건너뜀 → 중간에 끊겨도 이어서 가능)
+    # 1) generation (existing images are skipped → an interrupted run can be resumed)
     for name, unet, vae, te in variants:
         d = out_dir / name
         d.mkdir(parents=True, exist_ok=True)
         todo = [(i, s) for i, s in jobs if not (d / f"{i:04d}_{s}.png").exists()]
         if not todo:
-            print(f"[{name}] 이미 {len(jobs)} 장 있음")
+            print(f"[{name}] all {len(jobs)} images already exist")
             continue
         pipe = OnnxTxt2Img(args.model_dir, unet=unet, vae_decoder=vae, text_encoder=te, threads=args.threads)
         for k, (i, s) in enumerate(todo):
             res = pipe(prompts[i], steps=args.steps, guidance_scale=args.guidance, sampler=args.sampler, seed=s)
             res.pil().save(d / f"{i:04d}_{s}.png")
             if (k + 1) % 10 == 0 or k + 1 == len(todo):
-                print(f"[{name}] {k + 1}/{len(todo)}  (최근 1장 {res.timings['total_wo_load']:.1f}s)", flush=True)
+                print(f"[{name}] {k + 1}/{len(todo)}  (last image {res.timings['total_wo_load']:.1f}s)", flush=True)
         pipe.release()
 
-    # 2) 지표
+    # 2) metrics
     paths = {n: [out_dir / n / f"{i:04d}_{s}.png" for i, s in jobs] for n in names}
     job_prompts = [prompts[i] for i, _ in jobs]
     ref = names[0]
@@ -179,13 +179,13 @@ def main() -> None:
         indent=2, ensure_ascii=False), encoding="utf-8")
 
     cols = ["psnr_vs_ref_mean", "psnr_vs_ref_min"] + (["clip_score"] if args.clip else []) + (["fid"] if args.fid else [])
-    print(f"\n기준: {ref}  ({len(jobs)} 장)")
+    print(f"\nreference: {ref}  ({len(jobs)} images)")
     print(f"{'variant':<28}" + "".join(f"{c:>18}" for c in cols))
     for n in names:
         print(f"{n:<28}" + "".join(f"{metrics[n][c]:>18.3f}" if c in metrics[n] else f"{'-':>18}" for c in cols))
     if args.fid and len(jobs) < 500:
-        print("[참고] FID 는 표본이 적으면(<수백 장) 편향이 크다. 순위 비교 정도로만 쓸 것.")
-    print(f"저장: {out_dir / 'metrics.json'}, {grid}")
+        print("[note] FID is strongly biased with few samples (< a few hundred images). Use it only to compare rankings.")
+    print(f"saved: {out_dir / 'metrics.json'}, {grid}")
 
 
 if __name__ == "__main__":

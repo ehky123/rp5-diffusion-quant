@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""app.py — [RP5] 브라우저 데모 (Gradio).  ※ 작성 환경에 gradio 가 없어 실행은 못 해 봤다.
+"""app.py — [RP5] browser demo (Gradio).  Note: not run yet (gradio was not available where this was written).
 
     pip install gradio
     python app.py --model-dir models/tiny-sd-lcm --unet unet/model.int8-mixed.onnx --vae-decoder taesd_decoder --threads 4
-    → 같은 네트워크의 다른 기기에서 http://<파이 IP>:7860
+    → then open http://<Pi IP>:7860 from another device on the same network
 """
 from __future__ import annotations
 
@@ -36,10 +36,10 @@ def main() -> None:
         res = pipe(prompt, steps=int(steps), seed=int(seed))
         t = res.timings
         temp = cpu_temp_c()
-        info = (f"UNet {t['unet_total']:.1f}s ({len(t['unet_steps'])} step, step당 {t['unet_total'] / len(t['unet_steps']):.2f}s)"
+        info = (f"UNet {t['unet_total']:.1f}s ({len(t['unet_steps'])} step, {t['unet_total'] / len(t['unet_steps']):.2f}s per step)"
                 f" + text {t['text_encode']:.2f}s + VAE {t['vae_decode']:.2f}s = {t['total_wo_load']:.1f}s"
                 f" | RSS {rss_mb():.0f} MB" + (f" | {temp:.0f}°C" if temp is not None else "")
-                + f"\nUNet: {pipe.paths['unet'].name}, 디코더: {pipe.paths['vae_decoder'].parent.name}")
+                + f"\nUNet: {pipe.paths['unet'].name}, decoder: {pipe.paths['vae_decoder'].parent.name}")
         return res.pil(), info
 
     demo = gr.Interface(
@@ -47,7 +47,7 @@ def main() -> None:
         inputs=[gr.Textbox(label="Prompt", value="a photo of a corgi on the beach"),
                 gr.Slider(1, 8, value=int(d["steps"]), step=1, label="Steps"),
                 gr.Number(value=0, precision=0, label="Seed")],
-        outputs=[gr.Image(label="Result"), gr.Textbox(label="측정", lines=2)],
+        outputs=[gr.Image(label="Result"), gr.Textbox(label="Measurements", lines=2)],
         title="RP5 Quantized Diffusion",
         description=f"{pipe.meta['source']['repo']} · {pipe.meta['width']}x{pipe.meta['height']} · ONNX Runtime CPU",
     )

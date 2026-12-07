@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""tools/group_image_probe.py — [PC] 노드 그룹 하나만 INT8 로 양자화했을 때 "이미지"가 어떻게 되는지 본다.
+"""tools/group_image_probe.py — [PC] shows what happens to the "image" when only one node group is quantized to INT8.
 
-04_sensitivity.py 는 UNet 출력의 SQNR 만 잰다. 1-step 모델(sdxs)에서는 SQNR 이 비슷해도 그림이
-깨끗한 경우와 노이즈로 덮이는 경우가 갈리므로, 그룹마다 실제로 이미지를 만들어 비교한다.
+04_sensitivity.py measures only the SQNR of the UNet output. With a 1-step model (sdxs), a similar SQNR can mean either
+a clean picture or one covered in noise, so this tool makes real images for each group and compares them.
 
     python tools/group_image_probe.py --model-dir models/sdxs --out eval/sdxs_probe \
         --groups res_all='resnets' res_conv1='resnets.*\\.conv1/' res_conv2='resnets.*\\.conv2/'
 
-  --groups 이름=정규식 ... : 노드 이름(<모듈 경로>/<OpType>)이 정규식에 맞는 Conv/MatMul/Gemm 만 INT8 로 한다.
-출력: <out>/<이름>/NNNN_S.png, <out>/metrics.json (tools/compare_sheet.py 로 시트를 만들 수 있는 형식)
-지표: eps SQNR(UNet 출력), x0 SQNR(Euler 1 step 의 최종 latent), FP32 이미지 대비 PSNR,
-      hf_ratio = 이미지의 고주파 에너지(|Laplacian| 평균)를 FP32 이미지의 값으로 나눈 것. 1 보다 크면 노이즈가 늘었다는 뜻.
+  --groups name=regex ... : only the Conv/MatMul/Gemm nodes whose names (<module path>/<OpType>) match the regex go to INT8.
+Output: <out>/<name>/NNNN_S.png, <out>/metrics.json (in a format that tools/compare_sheet.py can make sheets from)
+Metrics: eps SQNR (UNet output), x0 SQNR (final latent of the 1-step Euler), PSNR against the FP32 image,
+         hf_ratio = high-frequency energy of the image (mean |Laplacian|) divided by that of the FP32 image. Above 1 means more noise.
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def sqnr(ref: list[np.ndarray], out: list[np.ndarray]) -> float:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-dir", required=True)
-    p.add_argument("--groups", nargs="+", required=True, help="이름=정규식 ...")
+    p.add_argument("--groups", nargs="+", required=True, help="name=regex ...")
     p.add_argument("--prompts", default=str(Path(__file__).resolve().parent.parent / "prompts" / "eval.txt"))
     p.add_argument("--num-prompts", type=int, default=4)
     p.add_argument("--calib-samples", type=int, default=64)
@@ -105,13 +105,13 @@ def main() -> None:
     metrics: dict[str, dict] = {"fp32": {"images": len(prompts)}}
     variants: dict[str, dict] = {"fp32": {"unet": str(src), "nodes": 0}}
     tmp = src.with_name("model._probe_tmp.onnx")
-    print(f"{'group':<18}{'노드':>5}{'연산량%':>9}{'eps SQNR':>10}{'x0 SQNR':>9}{'PSNR':>8}{'hf_ratio':>10}")
+    print(f"{'group':<18}{'nodes':>5}{'MACs%':>9}{'eps SQNR':>10}{'x0 SQNR':>9}{'PSNR':>8}{'hf_ratio':>10}")
     for spec in args.groups:
         name, _, rx = spec.partition("=")
         pat = re.compile(rx)
         nodes = [n for n in names if pat.search(n)]
         if not nodes:
-            print(f"{name:<18} (맞는 노드 없음: {rx})")
+            print(f"{name:<18} (no matching nodes: {rx})")
             continue
         static_quantize(pre, tmp, calib, only=nodes, act_type=args.act_type)
         out = run_on_files(tmp, ev)
@@ -137,7 +137,7 @@ def main() -> None:
         {"reference": "fp32", "prompts": len(prompts), "seeds": 1, "variants": variants, "metrics": metrics,
          "calib_samples": len(calib), "eval_samples": len(ev), "act_type": args.act_type},
         indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"저장: {out_dir / 'metrics.json'}")
+    print(f"saved: {out_dir / 'metrics.json'}")
 
 
 if __name__ == "__main__":

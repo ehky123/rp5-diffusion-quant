@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 실제 모델을 받기 전에 도구 체인이 끝까지 도는지 1~2분 안에 확인한다 (무작위 가중치 초소형 모델, PC 용).
-#   bash tests/smoke_test.sh [작업폴더]
+# Checks in 1-2 minutes, before downloading real models, that the tool chain runs end to end (tiny model with random weights, for the PC).
+#   bash tests/smoke_test.sh [work_dir]
 set -e
 cd "$(dirname "$0")/.."
 T=${1:-/tmp/rp5diff_smoke}

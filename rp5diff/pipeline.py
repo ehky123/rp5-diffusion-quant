@@ -1,24 +1,24 @@
-"""ONNX Runtime 기반 text-to-image 파이프라인.
+"""Text-to-image pipeline on ONNX Runtime.
 
-의존성: numpy, onnxruntime, tokenizers (+ 이미지 저장 시 pillow). torch/diffusers/transformers 불필요.
+Dependencies: numpy, onnxruntime, tokenizers (+ pillow to save images). No torch/diffusers/transformers.
 
-모델 디렉터리 구조 (01_export_onnx.py 가 생성):
+Model directory layout (created by 01_export_onnx.py):
     <model_dir>/meta.json
     <model_dir>/tokenizer/tokenizer.json
     <model_dir>/text_encoder/model.onnx
-    <model_dir>/unet/model.onnx              (+ model.<tag>.onnx : 양자화 버전들)
+    <model_dir>/unet/model.onnx              (+ model.<tag>.onnx : quantized versions)
     <model_dir>/vae_decoder/model.onnx
-    <model_dir>/taesd_decoder/model.onnx     (선택)
+    <model_dir>/taesd_decoder/model.onnx     (optional)
 
-ONNX 입출력 규약
+ONNX input/output conventions
     text_encoder : input_ids[1,77] int64                      → last_hidden_state[1,77,D]
     unet         : sample[1,4,h,w], timestep[1] int64, encoder_hidden_states[1,77,D] (, timestep_cond[1,C])
                    → out_sample[1,4,h,w]
-    vae_decoder  : latent_sample[1,4,h,w] (UNet latent 그대로; scaling 은 그래프 안에 포함)
-                   → sample[1,3,8h,8w]  (값 범위 [-1, 1])
-    controlnet   : (선택, 11_export_controlnet.py) sample, timestep, encoder_hidden_states, control[1,3,8h,8w] (0~1)
+    vae_decoder  : latent_sample[1,4,h,w] (the UNet latent as is; the scaling is inside the graph)
+                   → sample[1,3,8h,8w]  (values in [-1, 1])
+    controlnet   : (optional, 11_export_controlnet.py) sample, timestep, encoder_hidden_states, control[1,3,8h,8w] (in [0, 1])
                    → down_res_0 .. down_res_{N-1}, mid_res
-    unet_ctrl    : (선택) unet 의 입력 + down_res_*, mid_res → out_sample
+    unet_ctrl    : (optional) the unet inputs + down_res_*, mid_res → out_sample
 """
 from __future__ import annotations
 
@@ -60,13 +60,14 @@ def make_session(
     so = ort.SessionOptions()
     so.graph_optimization_level = _OPT_LEVELS[opt_level]
     if threads:
-        so.intra_op_num_threads = int(threads)  # RP5: 4 (물리 코어 수)
+        so.intra_op_num_threads = int(threads)  # RP5: 4 (number of physical cores)
     so.inter_op_num_threads = 1
     so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    so.enable_cpu_mem_arena = arena  # False 로 하면 RSS 가 줄지만 약간 느려질 수 있음
+    so.enable_cpu_mem_arena = arena  # False lowers RSS but can be slightly slower
     so.log_severity_level = 3
-    # int8 활성값 QDQ 모델도 정수 커널(QLinearConv 등)로 융합되게 한다.
-    # ARM 빌드는 기본 허용, x86 은 기본 비허용이라 명시해 두면 PC 와 파이에서 같은 그래프가 된다.
+    # Let QDQ models with int8 activations be fused into integer kernels (QLinearConv etc.) too.
+    # ARM builds allow this by default and x86 builds do not; setting it explicitly
+    # gives the same graph on the PC and on the Pi.
     so.add_session_config_entry("session.qdqisint8allowed", "1")
     if profile_prefix is not None:
         so.enable_profiling = True
@@ -114,7 +115,7 @@ def _ramp(n: int, overlap: int) -> np.ndarray:
 @dataclass
 class GenOutput:
     image: np.ndarray | None  # (H, W, 3) uint8
-    latents: np.ndarray  # (1, 4, h, w) float32, 디코더에 넣기 직전 값
+    latents: np.ndarray  # (1, 4, h, w) float32, the values just before the decoder
     timings: dict = field(default_factory=dict)
 
     def pil(self):
@@ -124,14 +125,15 @@ class GenOutput:
 
 
 class OnnxTxt2Img:
-    """세 개의 ONNX(text_encoder / unet / vae_decoder)로 이미지를 생성한다.
+    """Generates images with three ONNX models (text_encoder / unet / vae_decoder).
 
     Args:
-        model_dir: 01_export_onnx.py 의 출력 디렉터리
-        unet / text_encoder / vae_decoder: 사용할 ONNX 경로. model_dir 기준 상대경로,
-            절대경로, 또는 meta.json 의 components 키(예: "taesd_decoder") 모두 가능.
-        threads: intra-op 스레드 수 (None 이면 ORT 기본값 = 물리 코어 수)
-        low_mem: True 면 단계가 끝날 때마다 세션을 해제 (피크 메모리↓, 반복 생성 시 로드 시간↑)
+        model_dir: output directory of 01_export_onnx.py
+        unet / text_encoder / vae_decoder: ONNX paths to use. A path relative to model_dir,
+            an absolute path, or a components key of meta.json (e.g. "taesd_decoder").
+        threads: number of intra-op threads (None = ORT default = number of physical cores)
+        low_mem: if True, release each session when its stage ends (lower peak memory,
+            but more load time when generating repeatedly)
     """
 
     def __init__(
@@ -158,8 +160,9 @@ class OnnxTxt2Img:
             "unet": self._resolve(unet, "unet"),
             "vae_decoder": self._resolve(vae_decoder, "vae_decoder"),
         }
-        # ControlNet (사진 → 윤곽선 → 그림). 경로를 직접 줬으면 반드시 있어야 하고,
-        # meta.json 의 기본 파일(FP32)은 있을 때만 쓴다(파이에는 INT8 파일만 보내므로 없어도 txt2img 는 돼야 한다)
+        # ControlNet (photo → outlines → picture). A path given explicitly must exist;
+        # the default files in meta.json (FP32) are used only if present (only the INT8
+        # files are copied to the Pi, so txt2img must work without them)
         for key, value in (("controlnet", controlnet), ("unet_ctrl", unet_ctrl)):
             if value:
                 self.paths[key] = self._resolve(value, key)
@@ -176,14 +179,14 @@ class OnnxTxt2Img:
         self._sessions: dict[str, ort.InferenceSession] = {}
         self.load_times: dict[str, float] = {}
         self.profile_files: dict[str, str] = {}
-        self.on_unet_input: Callable[[dict], None] | None = None  # calibration 수집용 hook
+        self.on_unet_input: Callable[[dict], None] | None = None  # hook for collecting calibration data
         self.on_controlnet_input: Callable[[dict], None] | None = None
 
-    # ------------------------------------------------------------------ 세션 관리
+    # ------------------------------------------------------------------ sessions
     def _resolve(self, value: str | None, key: str) -> Path:
         comps = self.meta["components"]
         value = value or comps[key]
-        value = comps.get(value, value)  # "taesd_decoder" 같은 키 허용
+        value = comps.get(value, value)  # also accept keys such as "taesd_decoder"
         for cand in (self.model_dir / value, Path(value)):
             if cand.exists():
                 return cand
@@ -215,7 +218,7 @@ class OnnxTxt2Img:
             del sess
         gc.collect()
 
-    # ------------------------------------------------------------------ 구성 요소
+    # ------------------------------------------------------------------ components
     def encode_prompt(self, prompt: str) -> np.ndarray:
         sess = self.session("text_encoder")
         inp = sess.get_inputs()[0]
@@ -223,7 +226,7 @@ class OnnxTxt2Img:
         return sess.run(None, {inp.name: ids})[0].astype(np.float32)
 
     def latent_shape(self, name: str | None = "unet") -> tuple[int, int, int, int]:
-        """name=None 이면 세션을 만들지 않고 meta.json 의 크기를 쓴다."""
+        """With name=None, use the size in meta.json without creating a session."""
         f = int(self.meta["vae_scale_factor"])
         if name is None:
             return (1, int(self.meta["latent_channels"]), int(self.meta["height"]) // f, int(self.meta["width"]) // f)
@@ -235,7 +238,7 @@ class OnnxTxt2Img:
 
     def unet_forward(self, x: np.ndarray, t: int, emb: np.ndarray, w_emb: np.ndarray | None = None,
                      extra: dict | None = None, name: str = "unet") -> np.ndarray:
-        """extra: 추가 입력(ControlNet 잔차 down_res_*, mid_res). name: "unet" 또는 "unet_ctrl"."""
+        """extra: additional inputs (ControlNet residuals down_res_*, mid_res). name: "unet" or "unet_ctrl"."""
         sess = self.session(name)
         feed = {}
         for inp in sess.get_inputs():
@@ -260,7 +263,7 @@ class OnnxTxt2Img:
 
     @staticmethod
     def prepare_control(control: np.ndarray) -> np.ndarray:
-        """(H, W) 또는 (H, W, 3) uint8 → (1, 3, H, W) float32 0~1. 이미 (1, 3, H, W) float 면 그대로."""
+        """(H, W) or (H, W, 3) uint8 → (1, 3, H, W) float32 in [0, 1]. A (1, 3, H, W) float input is returned as is."""
         c = np.asarray(control)
         if c.ndim == 4:
             return np.ascontiguousarray(c, dtype=np.float32)
@@ -269,7 +272,7 @@ class OnnxTxt2Img:
         return np.ascontiguousarray(c.transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
 
     def controlnet_forward(self, x: np.ndarray, t: int, emb: np.ndarray, control: np.ndarray, scale: float = 1.0) -> dict:
-        """ControlNet 잔차를 {출력 이름: 배열 * scale} 로 돌려준다."""
+        """Returns the ControlNet residuals as {output name: array * scale}."""
         sess = self.session("controlnet")
         feed = {}
         for inp in sess.get_inputs():
@@ -293,7 +296,7 @@ class OnnxTxt2Img:
         return {o.name: (v * np.float32(scale)).astype(np.float32) for o, v in zip(sess.get_outputs(), outs)}
 
     def decode(self, latents: np.ndarray) -> np.ndarray:
-        """latent → (H, W, 3) uint8. 디코더의 입력 크기가 latent 보다 작으면 타일 디코딩."""
+        """latent → (H, W, 3) uint8. Decodes in tiles if the decoder input is smaller than the latent."""
         sess = self.session("vae_decoder")
         inp = sess.get_inputs()[0]
         th, tw = inp.shape[2], inp.shape[3]
@@ -322,7 +325,7 @@ class OnnxTxt2Img:
                 wsum[:, y * f : (y + th) * f, x * f : (x + tw) * f] += weight
         return out / wsum
 
-    # ------------------------------------------------------------------ 생성
+    # ------------------------------------------------------------------ generation
     def __call__(
         self,
         prompt: str,
@@ -338,15 +341,16 @@ class OnnxTxt2Img:
         control: np.ndarray | None = None,
         control_scale: float | None = None,
     ) -> GenOutput:
-        """이미지 1장 생성.
+        """Generates one image.
 
-        control: ControlNet 조건 이미지(검은 바탕에 흰 선). (H, W) uint8 또는 (1, 3, H, W) float 0~1.
-            주면 controlnet + unet_ctrl 로 생성한다(사진의 윤곽선을 따라 그린다).
-        control_scale: ControlNet 잔차에 곱하는 값 (기본: meta.json 의 controlnet.default_scale, 없으면 0.8).
+        control: ControlNet condition image (white lines on black). (H, W) uint8 or (1, 3, H, W) float in [0, 1].
+            If given, the image is generated with controlnet + unet_ctrl (it follows the outlines of the photo).
+        control_scale: factor applied to the ControlNet residuals (default: controlnet.default_scale in meta.json, else 0.8).
 
-        latents: 초기 노이즈(표준정규, UNet latent shape). None 이면 seed 로 생성.
-        prompt_embeds: 텍스트 인코더 출력을 직접 줄 때(프롬프트 보간 등).
-        같은 seed 면 step 마다 주입되는 노이즈도 항상 같다(FP32 vs INT8 비교, 영상 보간에 필요).
+        latents: initial noise (standard normal, UNet latent shape). If None, it is made from the seed.
+        prompt_embeds: to pass the text encoder output directly (prompt interpolation etc.).
+        The same seed always gives the same noise at every step as well (needed for FP32 vs INT8
+        comparisons and for video interpolation).
         """
         d = self.meta["defaults"]
         steps = int(steps or d["steps"])
@@ -367,7 +371,7 @@ class OnnxTxt2Img:
         t_all = time.perf_counter()
         marks = {"start": t_all}
 
-        # 1) 텍스트 인코딩
+        # 1) text encoding
         uncond = None
         if prompt_embeds is None or use_cfg:
             self.session("text_encoder")
@@ -384,8 +388,9 @@ class OnnxTxt2Img:
         cond = np.ascontiguousarray(cond, dtype=np.float32)
         marks["text_end"] = time.perf_counter()
 
-        # 2) 디노이징 루프
-        # low_mem + control 에서는 ControlNet 을 먼저 올렸다 내린 뒤 UNet 을 올린다(둘을 동시에 올리지 않는다)
+        # 2) denoising loop
+        # With low_mem + control, the ControlNet is loaded and released first, then the UNet is loaded
+        # (the two are never loaded at the same time)
         swap = control is not None and self.low_mem
         self.session("controlnet" if control is not None else unet_name)
         if control is not None and not swap:
@@ -415,7 +420,7 @@ class OnnxTxt2Img:
             if control is not None:
                 extra = self.controlnet_forward(xin, int(t), cond, control, control_scale)
                 cn_times.append(time.perf_counter() - t0)
-                if swap:  # 모델을 바꿔 올리는 시간은 step 시간에서 뺀다 (load 시간으로 따로 보고된다)
+                if swap:  # time spent swapping models is taken out of the step time (it is reported as load time)
                     t_swap = time.perf_counter()
                     self.release("controlnet")
                     self.session(unet_name)
@@ -434,14 +439,14 @@ class OnnxTxt2Img:
         timings["unet_steps"] = step_times
         timings["unet_total"] = float(sum(step_times))
         timings["unet_evals_per_step"] = 2 if use_cfg else 1
-        timings["controlnet_total"] = float(sum(cn_times))  # unet_total 에 포함된 시간 중 ControlNet 몫
+        timings["controlnet_total"] = float(sum(cn_times))  # the ControlNet share of the time in unet_total
         if self.low_mem:
             self.release(unet_name)
             if control is not None:
                 self.release("controlnet")
         marks["unet_end"] = time.perf_counter()
 
-        # 3) VAE 디코딩
+        # 3) VAE decoding
         image = None
         if decode:
             self.session("vae_decoder")
@@ -451,10 +456,10 @@ class OnnxTxt2Img:
             if self.low_mem:
                 self.release("vae_decoder")
 
-        # 이번 호출에서 새로 만든 세션의 로드 시간만 보고
+        # report only the load times of sessions created in this call
         timings["load"] = {k: v for k, v in self.load_times.items() if k not in loaded_before}
         marks["end"] = time.perf_counter()
-        timings["marks"] = marks  # 단계별 메모리 피크 계산용 절대 시각
+        timings["marks"] = marks  # absolute times, used for the memory peak of each stage
         timings["total"] = marks["end"] - t_all
         timings["total_wo_load"] = timings["text_encode"] + timings["unet_total"] + timings.get("vae_decode", 0.0)
         timings["config"] = {"steps": steps, "guidance_scale": guidance, "sampler": sampler_name, "seed": int(seed),

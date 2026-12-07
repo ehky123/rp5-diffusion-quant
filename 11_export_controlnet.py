@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""11_export_controlnet.py — [PC] ControlNet 과, ControlNet 잔차를 입력으로 받는 UNet 을 ONNX 로 내보낸다.
+"""11_export_controlnet.py — [PC] exports the ControlNet, and a UNet that takes the ControlNet residuals as inputs, to ONNX.
 
-사진 → 윤곽선(스케치) → 프롬프트 스타일의 그림 (05_generate.py --photo) 에 쓴다.
-1-step 모델(SDXS)은 중간 timestep 에서 디노이징이 되지 않아 일반 img2img 를 쓸 수 없으므로,
-구조는 ControlNet 으로 전달한다.
+Used for photo → outlines (sketch) → picture in the style of the prompt (05_generate.py --photo).
+A 1-step model (SDXS) cannot denoise from an intermediate timestep, so plain img2img does not work;
+the structure is passed in through the ControlNet instead.
 
     python 11_export_controlnet.py --model-dir models/sdxs --controlnet IDKiro/sdxs-512-dreamshaper-sketch
 
-출력
+Output
     <model-dir>/controlnet/model.onnx
-        sample[1,4,h,w], timestep[1] int64, encoder_hidden_states[1,77,D], control[1,3,8h,8w] (0~1, 검은 바탕에 흰 선)
-        → down_res_0 .. down_res_{N-1}, mid_res   (conditioning scale 은 곱하지 않은 값. 파이프라인에서 곱한다)
+        sample[1,4,h,w], timestep[1] int64, encoder_hidden_states[1,77,D], control[1,3,8h,8w] (in [0, 1], white lines on black)
+        → down_res_0 .. down_res_{N-1}, mid_res   (not multiplied by the conditioning scale; the pipeline does that)
     <model-dir>/unet_ctrl/model.onnx
         sample, timestep, encoder_hidden_states, down_res_0 .. down_res_{N-1}, mid_res → out_sample
-        (가중치와 노드 이름은 unet/model.onnx 와 같다. 잔차 입력만 추가된다)
-    meta.json 의 components 에 controlnet, unet_ctrl 을 추가한다.
+        (same weights and node names as unet/model.onnx; only the residual inputs are added)
+    controlnet and unet_ctrl are added to the components in meta.json.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ _spec.loader.exec_module(exp)
 
 
 def export_multi(name, module, args, input_names, output_names, dst: Path, exporter: str, opset: int) -> dict:
-    """export_component 의 다중 출력 판: export → 노드 이름 정규화 → 저장 → ORT 로 모든 출력 검증."""
+    """Multi-output version of export_component: export → normalize node names → save → check all outputs with ORT."""
     import onnx
     import onnxruntime as ort
     import torch
@@ -61,7 +61,7 @@ def export_multi(name, module, args, input_names, output_names, dst: Path, expor
     got_in = [i.name for i in sess.get_inputs()]
     got_out = [o.name for o in sess.get_outputs()]
     if got_in != list(input_names) or got_out != list(output_names):
-        raise SystemExit(f"{name}: 입출력 이름이 다르다. 입력 {got_in}, 출력 {got_out}")
+        raise SystemExit(f"{name}: unexpected input/output names. inputs {got_in}, outputs {got_out}")
     out = sess.run(None, {n: a.numpy() for n, a in zip(input_names, args)})
     del sess
     diff = max(float(np.abs(o - r).max()) for o, r in zip(out, ref))
@@ -74,15 +74,15 @@ def export_multi(name, module, args, input_names, output_names, dst: Path, expor
         "inputs": list(input_names), "outputs": list(output_names),
     }
     print(f"  {name:<12} {info['size_mb']:>8.1f} MB  params={info['params_m']:>7.2f}M  nodes={n_nodes:>5}  "
-          f"exporter={exporter}  max|ORT-torch|={diff:.2e} (기준 최대값 {info['verify_ref_abs_max']:.2f})")
+          f"exporter={exporter}  max|ORT-torch|={diff:.2e} (reference max {info['verify_ref_abs_max']:.2f})")
     return info
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--model-dir", required=True, help="01_export_onnx.py 의 출력 디렉터리 (meta.json 이 있어야 한다)")
+    p.add_argument("--model-dir", required=True, help="output directory of 01_export_onnx.py (must contain meta.json)")
     p.add_argument("--controlnet", default="IDKiro/sdxs-512-dreamshaper-sketch")
-    p.add_argument("--default-scale", type=float, default=0.8, help="meta.json 에 적을 기본 conditioning scale")
+    p.add_argument("--default-scale", type=float, default=0.8, help="default conditioning scale written to meta.json")
     p.add_argument("--exporter", default="auto", choices=["auto", "dynamo", "legacy"])
     p.add_argument("--opset", type=int, default=0)
     args = p.parse_args()
@@ -95,7 +95,7 @@ def main() -> None:
     repo = meta["source"]["repo"]
     torch.manual_seed(0)
     exporter = exp.pick_exporter(args.exporter)
-    print(f"[1/3] 로드: UNet {repo}, ControlNet {args.controlnet}")
+    print(f"[1/3] loading: UNet {repo}, ControlNet {args.controlnet}")
     unet = UNet2DConditionModel.from_pretrained(repo, subfolder="unet", torch_dtype=torch.float32).eval()
     cn = ControlNetModel.from_pretrained(args.controlnet, torch_dtype=torch.float32).eval()
 
@@ -128,7 +128,7 @@ def main() -> None:
     with torch.no_grad():
         res = cnw(sample, t, ehs, control)
     res_names = [f"down_res_{i}" for i in range(len(res) - 1)] + ["mid_res"]
-    print("      잔차:", ", ".join(f"{n}{list(r.shape)}" for n, r in zip(res_names, res)))
+    print("      residuals:", ", ".join(f"{n}{list(r.shape)}" for n, r in zip(res_names, res)))
 
     print(f"[2/3] ONNX export (exporter={exporter})")
     report = {}
@@ -146,7 +146,7 @@ def main() -> None:
                           "control": "RGB 0~1, white lines on black (rp5diff.imageprep.edge_map)"}
     meta.setdefault("export", {}).setdefault("report", {}).update(report)
     (model_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[3/3] 완료 → {model_dir / 'controlnet'}, {model_dir / 'unet_ctrl'} (meta.json 갱신)")
+    print(f"[3/3] done -> {model_dir / 'controlnet'}, {model_dir / 'unet_ctrl'} (meta.json updated)")
 
 
 if __name__ == "__main__":

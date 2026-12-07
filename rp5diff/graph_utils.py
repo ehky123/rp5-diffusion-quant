@@ -1,12 +1,12 @@
-"""ONNX 그래프 유틸리티 (onnx 만 필요, torch 불필요).
+"""ONNX graph utilities (need only onnx, not torch).
 
-핵심 아이디어
-- export 직후 모든 노드 이름을 ``<모듈 경로>/<OpType>`` 형태로 통일한다.
-  예) ``down_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q/MatMul``
-  → legacy(TorchScript)/dynamo 어느 exporter 를 쓰든 같은 규칙으로 층을 고를 수 있고,
-    Netron 이나 ORT 프로파일에서도 어떤 블록인지 바로 보인다.
-- ``scope_of(name)`` = 첫 번째 ``/`` 앞부분. ORT 전처리가 붙이는 ``.../MatMulAddFusion`` 같은
-  접미사가 붙어도 모듈 경로는 유지된다.
+Main idea
+- Right after export, every node name is rewritten as ``<module path>/<OpType>``.
+  e.g. ``down_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q/MatMul``
+  → layers can be selected with the same rules whichever exporter was used (legacy (TorchScript) or dynamo),
+    and Netron or an ORT profile shows at once which block a node belongs to.
+- ``scope_of(name)`` = the part before the first ``/``. The module path survives suffixes such as
+  ``.../MatMulAddFusion`` that ORT preprocessing appends.
 """
 from __future__ import annotations
 
@@ -21,15 +21,15 @@ import numpy as np
 import onnx
 
 QUANT_OP_TYPES = ("Conv", "MatMul", "Gemm")
-_EXTERNAL_THRESHOLD = int(1.8 * 1024**3)  # protobuf 2GB 한계보다 약간 작게
+_EXTERNAL_THRESHOLD = int(1.8 * 1024**3)  # a little below the 2 GB protobuf limit
 
 # --------------------------------------------------------------------------------------
-# 저장 / 크기
+# Saving / size
 # --------------------------------------------------------------------------------------
 
 
 def onnx_total_size(path: str | Path) -> int:
-    """model.onnx + (있다면) 외부 데이터 파일 크기 합."""
+    """Size of model.onnx plus its external data file (if any)."""
     path = Path(path)
     size = path.stat().st_size
     data = path.with_name(path.name + ".data")
@@ -44,14 +44,14 @@ def uses_external_data(path: str | Path) -> bool:
 
 
 def save_onnx(model: onnx.ModelProto, dst: str | Path) -> bool:
-    """가중치가 크면 ``<name>.data`` 외부 파일 하나로, 작으면 단일 파일로 저장. 외부 데이터 사용 여부를 반환."""
+    """Saves large weights to one external ``<name>.data`` file, small models as a single file. Returns whether external data was used."""
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     data_name = dst.name + ".data"
     data_path = dst.with_name(data_name)
     for p in (dst, data_path):
         if p.exists():
-            p.unlink()  # onnx 는 기존 외부 데이터 파일 뒤에 이어 쓰므로 반드시 삭제
+            p.unlink()  # must be deleted: onnx appends to an existing external data file
     raw_bytes = sum(len(t.raw_data) for t in model.graph.initializer)
     external = raw_bytes > _EXTERNAL_THRESHOLD
     if external:
@@ -70,11 +70,11 @@ def save_onnx(model: onnx.ModelProto, dst: str | Path) -> bool:
 
 
 def consolidate_onnx(path: str | Path) -> bool:
-    """외부 데이터로 저장됐지만 2GB 미만인 모델을 단일 파일로 합친다(파이로 옮기기 편하게)."""
+    """Merges a model saved with external data but smaller than 2 GB into a single file (easier to copy to the Pi)."""
     path = Path(path)
     if not uses_external_data(path) or onnx_total_size(path) > _EXTERNAL_THRESHOLD:
         return False
-    model = onnx.load(str(path))  # 외부 데이터까지 메모리로 로드
+    model = onnx.load(str(path))  # loads the external data into memory too
     tmp = path.with_name(path.name + ".tmp")
     onnx.save(model, str(tmp))
     path.with_name(path.name + ".data").unlink()
@@ -83,19 +83,19 @@ def consolidate_onnx(path: str | Path) -> bool:
 
 
 # --------------------------------------------------------------------------------------
-# 노드 이름 정규화
+# Node-name normalization
 # --------------------------------------------------------------------------------------
 
 
 def _scope_from_metadata(node: onnx.NodeProto) -> str | None:
-    """dynamo exporter: metadata 의 name_scopes 에서 모듈 경로를 꺼낸다."""
+    """dynamo exporter: takes the module path from name_scopes in the metadata."""
     for p in node.metadata_props:
         if p.key == "pkg.torch.onnx.name_scopes":
             try:
                 scopes = ast.literal_eval(p.value)
             except (ValueError, SyntaxError):
                 return None
-            mods = [s for s in scopes[:-1] if s]  # 마지막 원소는 fx 노드 이름
+            mods = [s for s in scopes[:-1] if s]  # the last element is the fx node name
             return mods[-1] if mods else ""
     return None
 
@@ -109,7 +109,7 @@ def _scope_from_legacy_name(name: str) -> str | None:
 
 
 def normalize_node_names(model: onnx.ModelProto, wrapper_attr: str = "m") -> int:
-    """모든 노드 이름을 '<모듈 경로>/<OpType>[_k]' 로 바꾼다. 모듈 경로를 찾은 노드 수를 반환."""
+    """Renames every node to '<module path>/<OpType>[_k]'. Returns the number of nodes whose module path was found."""
     used: Counter = Counter()
     found = 0
     prefix = wrapper_attr + "."
@@ -139,7 +139,7 @@ def scope_of(node_or_name) -> str:
 
 
 # --------------------------------------------------------------------------------------
-# 층 분류 (mixed-precision 프리셋의 근거)
+# Layer classification (the basis of the mixed-precision presets)
 # --------------------------------------------------------------------------------------
 
 _BLOCK_RE = re.compile(r"((?:down_blocks|up_blocks)\.\d+|mid_block)")
@@ -152,19 +152,19 @@ def const_tensor_names(graph: onnx.GraphProto) -> set[str]:
 
 
 def classify_node(node: onnx.NodeProto, consts: set[str]) -> tuple[str, str]:
-    """(block, kind) 를 반환. 양자화 대상(Conv/MatMul/Gemm)이 아닌 노드는 kind='-'.
+    """Returns (block, kind). Nodes that are not quantization targets (Conv/MatMul/Gemm) get kind='-'.
 
     kind:
-      attn_matmul   : 가중치가 없는 MatMul (Q·Kᵀ, softmax(A)·V) — 활성×활성 곱. 8bit 에 가장 취약
-      time_emb      : timestep 임베딩 경로 (time_embedding, time_emb_proj, cond_proj)
-      io_conv       : 입출력 conv (conv_in / conv_out / post_quant_conv)
-      attn_self     : self-attention 의 to_q/to_k/to_v/to_out
-      attn_cross    : cross-attention 의 to_q/to_k/to_v/to_out
-      attn_ff       : transformer block 의 feed-forward
-      attn_proj     : Transformer2DModel 의 proj_in / proj_out
-      res_conv      : ResNet block 의 conv1/conv2/shortcut
+      attn_matmul   : MatMul without weights (Q·Kᵀ, softmax(A)·V), an activation × activation product. Most sensitive to 8 bits
+      time_emb      : timestep embedding path (time_embedding, time_emb_proj, cond_proj)
+      io_conv       : input/output conv (conv_in / conv_out / post_quant_conv)
+      attn_self     : to_q/to_k/to_v/to_out of self-attention
+      attn_cross    : to_q/to_k/to_v/to_out of cross-attention
+      attn_ff       : feed-forward of a transformer block
+      attn_proj     : proj_in / proj_out of Transformer2DModel
+      res_conv      : conv1/conv2/shortcut of a ResNet block
       resample      : down/upsampler conv
-      other         : 그 외 (텍스트 인코더의 linear 등)
+      other         : everything else (the text encoder's linear layers, etc.)
     """
     if node.op_type not in QUANT_OP_TYPES:
         return ("-", "-")
@@ -195,7 +195,7 @@ def classify_node(node: onnx.NodeProto, consts: set[str]) -> tuple[str, str]:
     return (block, "other")
 
 
-# 프리셋: "FP32 로 남길 kind" 집합
+# Presets: the set of kinds to keep in FP32
 PRESET_EXCLUDE_KINDS = {
     "full": set(),
     "mixed": {"attn_matmul", "time_emb", "io_conv"},
@@ -214,7 +214,7 @@ def quantizable_nodes(model: onnx.ModelProto) -> list[tuple[onnx.NodeProto, str,
 
 
 def group_nodes(model: onnx.ModelProto, group_by: str = "kind") -> dict[str, list[str]]:
-    """민감도 분석용 그룹핑. group_by: kind | block | block_kind"""
+    """Grouping for the sensitivity analysis. group_by: kind | block | block_kind"""
     groups: dict[str, list[str]] = defaultdict(list)
     for n, block, kind in quantizable_nodes(model):
         key = {"kind": kind, "block": block, "block_kind": f"{block}:{kind}"}[group_by]
@@ -223,7 +223,7 @@ def group_nodes(model: onnx.ModelProto, group_by: str = "kind") -> dict[str, lis
 
 
 # --------------------------------------------------------------------------------------
-# MACs 추정 (어느 층이 연산량을 얼마나 차지하는지 → 무엇을 양자화해야 이득인지)
+# MACs estimate (which layers hold how much of the compute → what is worth quantizing)
 # --------------------------------------------------------------------------------------
 
 
@@ -238,18 +238,18 @@ def _shape_table(model: onnx.ModelProto) -> dict[str, list[int]]:
 
 
 def estimate_macs(model_path: str | Path) -> dict[str, float]:
-    """Conv/MatMul/Gemm 노드별 곱셈-누산 횟수(MACs) 추정. shape 를 모르면 0."""
+    """Estimates multiply-accumulates (MACs) per Conv/MatMul/Gemm node. 0 when the shape is unknown."""
     model_path = Path(model_path)
     model = onnx.load(str(model_path), load_external_data=False)
     if len(model.graph.value_info) < len(model.graph.node) // 4:
-        # shape 정보가 부족하면 onnx shape inference 를 디스크 기반으로 수행
+        # if shape information is missing, run onnx shape inference on disk
         with tempfile.TemporaryDirectory(dir=str(model_path.parent)) as td:
             tmp = Path(td) / "shape.onnx"
             try:
                 onnx.shape_inference.infer_shapes_path(str(model_path), str(tmp))
                 model = onnx.load(str(tmp), load_external_data=False)
             except Exception as e:  # noqa: BLE001
-                print(f"[warn] shape inference 실패 → MACs 일부가 0 으로 나올 수 있음: {e}")
+                print(f"[warn] shape inference failed -> some MACs may come out as 0: {e}")
     shapes = _shape_table(model)
     macs: dict[str, float] = {}
     for n in model.graph.node:
@@ -280,10 +280,10 @@ def estimate_macs(model_path: str | Path) -> dict[str, float]:
 
 
 def layer_features(model_path: str | Path) -> dict[str, dict]:
-    """모듈(scope) 단위 정적 특성: MACs, 가중치 바이트(FP32 기준), 출력 활성값 바이트, kind/block.
+    """Static features per module (scope): MACs, weight bytes (FP32), output activation bytes, kind/block.
 
-    06_benchmark.py --profile 의 층별 실측 시간과 scope 이름으로 조인해서
-    "시간 ≈ 연산 항 + 메모리 이동 항" 모델을 맞추는 데 쓴다(09_analyze_layers.py).
+    Joined by scope name with the measured per-layer times from 06_benchmark.py --profile
+    to fit the model "time ≈ compute term + memory-movement term" (09_analyze_layers.py).
     """
     model_path = Path(model_path)
     macs = estimate_macs(model_path)

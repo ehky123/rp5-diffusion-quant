@@ -1,4 +1,4 @@
-"""메모리 / 온도 / 스로틀링 측정 도우미 (라즈베리파이 & 일반 리눅스/맥/윈도우)."""
+"""Helpers to measure memory / temperature / throttling (Raspberry Pi and ordinary Linux/macOS/Windows)."""
 from __future__ import annotations
 
 import os
@@ -10,12 +10,12 @@ import time
 
 try:
     import psutil
-except ImportError:  # psutil 없이도 동작은 하게
+except ImportError:  # still works without psutil
     psutil = None
 
 
 def rss_mb() -> float:
-    """현재 프로세스의 RSS(MB)."""
+    """RSS of the current process (MB)."""
     if psutil is not None:
         return psutil.Process(os.getpid()).memory_info().rss / 1e6
     try:
@@ -26,7 +26,7 @@ def rss_mb() -> float:
 
 
 def peak_rss_mb() -> float:
-    """프로세스 시작 이후 최대 RSS(MB)."""
+    """Maximum RSS since the process started (MB)."""
     try:
         import resource
 
@@ -37,7 +37,7 @@ def peak_rss_mb() -> float:
 
 
 def cpu_temp_c() -> float | None:
-    """SoC 온도(°C). 라즈베리파이는 thermal_zone0 가 CPU 온도."""
+    """SoC temperature (°C). On the Raspberry Pi, thermal_zone0 is the CPU temperature."""
     try:
         with open("/sys/class/thermal/thermal_zone0/temp") as f:
             return int(f.read().strip()) / 1000.0
@@ -54,10 +54,10 @@ def cpu_freq_mhz() -> float | None:
 
 
 def throttled() -> str | None:
-    """`vcgencmd get_throttled` 결과. 0x0 이 아니면 저전압/스로틀링 이력이 있다는 뜻.
+    """Output of `vcgencmd get_throttled`. Anything other than 0x0 means under-voltage/throttling has occurred.
 
-    bit0: 저전압, bit1: 주파수 제한, bit2: 스로틀링 중, bit3: 소프트 온도 제한
-    bit16~19: 부팅 이후 위 상태가 한 번이라도 발생
+    bit0: under-voltage, bit1: frequency capped, bit2: throttled now, bit3: soft temperature limit
+    bit16-19: the states above have occurred at least once since boot
     """
     try:
         out = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=2).stdout
@@ -93,17 +93,17 @@ def system_info() -> dict:
 
 
 class RssSampler:
-    """백그라운드 스레드로 RSS 를 주기적으로 샘플링해 구간별 peak 를 잰다.
+    """Samples RSS periodically in a background thread to measure the peak of each interval.
 
-    ORT 추론 중에는 GIL 이 풀리므로 추론 도중의 메모리 피크도 잡힌다.
+    ORT releases the GIL during inference, so memory peaks in the middle of inference are caught too.
         with RssSampler() as s:
-            ...추론...
+            ...inference...
         print(s.peak_mb)
     """
 
     def __init__(self, interval: float = 0.05, record: bool = False):
         self.interval = interval
-        self.record = record  # True 면 (시각, RSS) 시계열을 저장 → peak_between() 사용 가능
+        self.record = record  # if True, keeps the (time, RSS) series → peak_between() can be used
         self.series: list[tuple[float, float]] = []
         self.peak_mb = 0.0
         self._stop = threading.Event()
@@ -121,13 +121,13 @@ class RssSampler:
             time.sleep(self.interval)
 
     def peak_between(self, t0: float, t1: float) -> float:
-        """perf_counter 기준 [t0, t1] 구간의 최대 RSS(MB). 샘플이 없으면 nan."""
+        """Maximum RSS (MB) in the interval [t0, t1] of perf_counter. nan if there are no samples."""
         vals = [v for t, v in self.series if t0 <= t <= t1]
         if vals:
             return max(vals)
         if not self.series:
             return float("nan")
-        mid = 0.5 * (t0 + t1)  # 구간이 샘플 간격보다 짧으면 가장 가까운 샘플로 대체
+        mid = 0.5 * (t0 + t1)  # if the interval is shorter than the sampling interval, use the nearest sample instead
         return min(self.series, key=lambda tv: abs(tv[0] - mid))[1]
 
     def reset(self):
