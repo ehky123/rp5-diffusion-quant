@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
-"""12_video_style.py - [RP5 / PC] convert a short video into a style, frame by frame (no torch needed).
-
-Each frame goes through the photo-to-image path (outlines -> ControlNet + UNet), then the frames are put back
-together as animated GIFs. Not real time: each frame takes as long as one photo.
+"""[Pi/PC] Restyle a short video frame by frame through the photo path (outlines -> ControlNet + UNet).
 
     python 12_video_style.py --model-dir models/sdxs --input photos/video_1202_150000 \
         --prompt "a man walking in a hallway" --style anime --out out/video_1202_150000
 
---input is a folder of frames (frame_000.jpg ..., made by the phone page of bundle/pi_upload.py) or a video file
-(needs ffmpeg). To keep frames consistent, every frame uses the same seed (same starting noise) and the same
-prompt, and the prompt is encoded only once. Models are loaded once and kept (use --low-mem on a tight Pi).
-
-Outputs in --out: frame_000.png ... (styled), styled.gif, side_by_side.gif (input | outlines | styled), run.json
-(timings, peak memory, temperatures). Messages are in English only.
+--input: a folder of frames (from the bundle/pi_upload.py phone page) or a video file (needs ffmpeg).
+All frames share one seed and one prompt encoding for consistency. Not real time: each frame costs one photo.
+Writes frame_NNN.png, styled.gif, side_by_side.gif (input | outlines | styled) and run.json to --out.
 """
 from __future__ import annotations
 
@@ -62,15 +56,15 @@ def main() -> None:
     p.add_argument("--input", required=True, help="folder of frames, or a video file (needs ffmpeg)")
     p.add_argument("--prompt", required=True, help="what is in the video, in English")
     p.add_argument("--style", default="anime", choices=sorted(gen.STYLES))
-    p.add_argument("--seed", type=int, default=0, help="same seed for every frame (keeps frames consistent)")
-    p.add_argument("--control-scale", type=float, help="how strongly the outlines are followed (default 0.8)")
+    p.add_argument("--seed", type=int, default=0, help="seed shared by all frames")
+    p.add_argument("--control-scale", type=float, help="outline strength (default 0.8)")
     p.add_argument("--edge-density", type=float, default=0.03)
     p.add_argument("--edge-thick", type=int, default=3)
     p.add_argument("--edge-blur", type=float, default=2.0)
-    p.add_argument("--fps", type=float, default=4.0, help="frames per second of the output (and of extraction from a file)")
-    p.add_argument("--max-seconds", type=float, default=3.0, help="only for a video file: use the first N seconds")
+    p.add_argument("--fps", type=float, default=4.0, help="output fps (also the extraction rate for a video file)")
+    p.add_argument("--max-seconds", type=float, default=3.0, help="video file only: use the first N seconds")
     p.add_argument("--max-frames", type=int, default=24)
-    p.add_argument("--gif-size", type=int, default=384, help="side of each picture in the GIFs")
+    p.add_argument("--gif-size", type=int, default=384, help="GIF tile size (px)")
     p.add_argument("--out", required=True)
     args = p.parse_args()
 

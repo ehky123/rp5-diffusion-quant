@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""11_export_controlnet.py — [PC] exports the ControlNet, and a UNet that takes the ControlNet residuals as inputs, to ONNX.
+"""[PC] Export a ControlNet and a UNet taking its residuals as inputs to ONNX (for 05_generate.py --photo).
 
-Used for photo → outlines (sketch) → picture in the style of the prompt (05_generate.py --photo).
-A 1-step model (SDXS) cannot denoise from an intermediate timestep, so plain img2img does not work;
-the structure is passed in through the ControlNet instead.
+A 1-step model (SDXS) cannot denoise from an intermediate timestep, so img2img does not work;
+the photo's outlines enter through the ControlNet instead.
 
-    python 11_export_controlnet.py --model-dir models/sdxs --controlnet IDKiro/sdxs-512-dreamshaper-sketch
+    python 11_export_controlnet.py --model-dir models/sdxs
 
-Output
-    <model-dir>/controlnet/model.onnx
-        sample[1,4,h,w], timestep[1] int64, encoder_hidden_states[1,77,D], control[1,3,8h,8w] (in [0, 1], white lines on black)
-        → down_res_0 .. down_res_{N-1}, mid_res   (not multiplied by the conditioning scale; the pipeline does that)
-    <model-dir>/unet_ctrl/model.onnx
-        sample, timestep, encoder_hidden_states, down_res_0 .. down_res_{N-1}, mid_res → out_sample
-        (same weights and node names as unet/model.onnx; only the residual inputs are added)
-    controlnet and unet_ctrl are added to the components in meta.json.
+Output (both added to meta.json components):
+    controlnet/model.onnx  sample[1,4,h,w], timestep[1] int64, encoder_hidden_states[1,77,D],
+                           control[1,3,8h,8w] (0..1, white lines on black) -> down_res_0..N-1, mid_res
+                           (unscaled: the pipeline applies the conditioning scale)
+    unet_ctrl/model.onnx   sample, timestep, encoder_hidden_states, down_res_*, mid_res -> out_sample
+                           (same weights and node names as unet/model.onnx)
 """
 from __future__ import annotations
 
@@ -36,7 +33,7 @@ _spec.loader.exec_module(exp)
 
 
 def export_multi(name, module, args, input_names, output_names, dst: Path, exporter: str, opset: int) -> dict:
-    """Multi-output version of export_component: export → normalize node names → save → check all outputs with ORT."""
+    """Multi-output export_component: export, normalize node names, save, check I/O names and all outputs with ORT."""
     import onnx
     import onnxruntime as ort
     import torch
@@ -80,7 +77,7 @@ def export_multi(name, module, args, input_names, output_names, dst: Path, expor
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--model-dir", required=True, help="output directory of 01_export_onnx.py (must contain meta.json)")
+    p.add_argument("--model-dir", required=True, help="01_export_onnx.py output dir (with meta.json)")
     p.add_argument("--controlnet", default="IDKiro/sdxs-512-dreamshaper-sketch")
     p.add_argument("--default-scale", type=float, default=0.8, help="default conditioning scale written to meta.json")
     p.add_argument("--exporter", default="auto", choices=["auto", "dynamo", "legacy"])

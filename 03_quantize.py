@@ -1,23 +1,15 @@
 #!/usr/bin/env python3
-"""03_quantize.py — [PC] ONNX Post-Training Quantization
+"""[PC] Post-training quantization of one ONNX component.
 
-What it supports
-  --mode static   : calibration-based INT8 (QDQ format). Runs on the Pi with the QLinearConv/QLinearMatMul integer kernels
-  --mode dynamic  : INT8 weights only; activation ranges are computed at run time (a reasonable choice for the text encoder)
-  --preset        : full (everything) | mixed (attention products, timestep embedding and input/output convs stay FP32) | conservative
-  --sensitivity   : also keeps in FP32 the K most sensitive groups from the 04_sensitivity.py result
-  --weight-bits 4 : W4A8 "simulation": the weights are snapped to a 4-bit grid, then run as INT8
-                    (to measure the quality impact; the file size stays that of INT8 and the theoretical size goes into the json)
+  --mode           static: calibrated INT8, QDQ (integer kernels on the Pi) | dynamic: INT8 weights only
+  --preset         full | mixed: attention matmuls, time embedding, in/out convs stay FP32
+                   | conservative: mixed + attention q/k/v/out and feed-forward layers
+  --weight-bits 4  W4A8 simulation: weights snapped to a 4-bit grid, stored and run as INT8 (quality impact only)
 
-Examples:
-    python 03_quantize.py --model-dir models/tiny-sd-lcm                       # UNet, static, mixed
-    python 03_quantize.py --model-dir models/tiny-sd-lcm --preset full --tag int8-full
-    python 03_quantize.py --model-dir models/tiny-sd-lcm --sensitivity models/tiny-sd-lcm/unet/sensitivity.kind.json --exclude-top-k 2
-    python 03_quantize.py --model-dir models/tiny-sd-lcm --weight-bits 4 --tag w4a8-mixed
-    python 03_quantize.py --model-dir models/tiny-sd-lcm --component text_encoder --mode dynamic
-    python 03_quantize.py --model-dir models/tiny-sd-lcm --component taesd_decoder --preset full
+    python 03_quantize.py --model-dir models/sdxs                     # UNet, static, mixed
+    python 03_quantize.py --model-dir models/sdxs --component text_encoder --mode dynamic
 
-Output: <component>/model.<tag>.onnx  +  model.<tag>.json (settings, size and SQNR → used for the report tables)
+Output: <component>/model.<tag>.onnx + model.<tag>.json (settings, sizes, SQNR vs FP32).
 """
 from __future__ import annotations
 
@@ -34,31 +26,31 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-dir", required=True)
     p.add_argument("--component", default="unet", choices=["unet", "text_encoder", "vae_decoder", "taesd_decoder", "controlnet", "unet_ctrl"])
-    p.add_argument("--input", help="input ONNX (path relative to model-dir). Default: the component's file in meta.json")
+    p.add_argument("--input", help="input ONNX relative to model-dir (default: from meta.json)")
     p.add_argument("--mode", default="static", choices=["static", "dynamic"])
     p.add_argument("--preset", default="mixed", choices=["full", "mixed", "conservative"])
     p.add_argument("--op-types", nargs="+", default=["Conv", "MatMul", "Gemm"], help="op types to quantize")
     p.add_argument("--exclude-kinds", nargs="*", default=[], help="extra kinds to keep in FP32 (e.g. attn_self attn_ff)")
-    p.add_argument("--exclude-regex", nargs="*", default=[], help="exclude nodes whose names match these regexes (e.g. 'up_blocks\\.3')")
+    p.add_argument("--exclude-regex", nargs="*", default=[], help="keep matching node names in FP32 (e.g. 'up_blocks\\.3')")
     p.add_argument("--sensitivity", help="json written by 04_sensitivity.py")
     p.add_argument("--exclude-top-k", type=int, default=0, help="keep the K most sensitive groups in FP32")
-    p.add_argument("--exclude-sqnr-below", type=float, help="keep in FP32 the groups whose SQNR, quantized alone, is below this value (dB)")
+    p.add_argument("--exclude-sqnr-below", type=float, help="keep groups whose solo-quantized SQNR is below this (dB) in FP32")
     p.add_argument("--calib-dir", help="default: <model-dir>/calib")
     p.add_argument("--calib-samples", type=int, default=64, help="0 = all")
-    p.add_argument("--eval-samples", type=int, default=8, help="samples for measuring SQNR (left out of calibration)")
+    p.add_argument("--eval-samples", type=int, default=8, help="held-out samples for the SQNR check")
     p.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile", "entropy"],
-                   help="percentile/entropy use a lot of memory on a large UNet (use fewer samples)")
+                   help="percentile/entropy need a lot of memory on a large UNet (use fewer samples)")
     p.add_argument("--percentile", type=float, default=99.999)
     p.add_argument("--act-type", default="qint8", choices=["qint8", "quint8"],
-                   help="activation type. ORT recommends qint8 on ARM; compare the speed with quint8 on the Pi")
+                   help="activation type (ORT recommends qint8 on ARM)")
     p.add_argument("--weight-type", default="qint8", choices=["qint8", "quint8"])
-    p.add_argument("--no-per-channel", action="store_true", help="turn off per-channel quantization of Conv weights")
-    p.add_argument("--reduce-range", action="store_true", help="7-bit weights (avoids the saturation problem on x86 without VNNI)")
+    p.add_argument("--no-per-channel", action="store_true", help="disable per-channel Conv weight quantization")
+    p.add_argument("--reduce-range", action="store_true", help="7-bit weights (avoids saturation on x86 without VNNI)")
     p.add_argument("--weight-bits", type=int, default=8, choices=[8, 4])
     p.add_argument("--w4-clip", default="mse", choices=["mse", "minmax"])
     p.add_argument("--w4-keep8-kinds", nargs="*", default=[], help="kinds to keep at 8 bits with W4")
     p.add_argument("--no-preprocess", action="store_true")
-    p.add_argument("--tag", help="output name model.<tag>.onnx (default: generated from the settings)")
+    p.add_argument("--tag", help="output model.<tag>.onnx (default: built from the settings)")
     return p.parse_args()
 
 

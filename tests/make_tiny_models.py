@@ -1,4 +1,7 @@
-"""Build tiny random SD-like pipelines locally (no HF access in sandbox) for smoke-testing."""
+"""Build tiny random-weight SD-like pipelines for the smoke test (no download needed).
+
+    python tests/make_tiny_models.py [out_dir]
+"""
 import json, os, sys, torch
 from pathlib import Path
 from diffusers import (UNet2DConditionModel, AutoencoderKL, AutoencoderTiny, StableDiffusionPipeline,

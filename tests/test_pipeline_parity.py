@@ -1,9 +1,8 @@
-"""Checks that the ONNX pipeline (rp5diff) and the diffusers (torch) pipeline give the same image.
+"""Check that the ONNX pipeline (rp5diff) and diffusers give the same image from the same initial noise.
 
     python tests/test_pipeline_parity.py <diffusers_dir> <exported_onnx_dir> [steps] [guidance] [sampler]
 
-Feeds the same initial noise to both and prints the maximum pixel difference of the final images.
-(lcm injects random noise at every step, so an exact comparison is possible only with 1 step)
+lcm adds random noise every step, so with lcm only 1 step compares exactly.
 """
 import inspect
 import os

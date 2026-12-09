@@ -1,17 +1,11 @@
 #!/usr/bin/env bash
-# [RP5, 2GB] Short video -> styled animation, frame by frame (INT8 ControlNet + INT8 UNet). English messages only.
-#
-#   bash bundle/pi_video.sh photos/video_1202_150000 "a man walking in a hallway"            # style: anime (default)
-#   bash bundle/pi_video.sh photos/video_1202_150000 "a man walking in a hallway" watercolor
+# [RP5, 2GB] Short video -> styled animation, frame by frame (INT8 ControlNet + INT8 UNet).
+#   bash bundle/pi_video.sh photos/video_1202_150000 "a man walking in a hallway" watercolor   # 3rd argument: style (default anime)
 #   FPS=2 SEED=1 bash bundle/pi_video.sh photos/video_1202_150000 "a man walking in a hallway"
-#   LOWMEM=1 bash bundle/pi_video.sh ...      # if it is killed (out of memory): load one model at a time, slower
-#
-# - The input is the folder of frames that the phone page (python bundle/pi_upload.py) saves,
-#   or a video file (then ffmpeg is needed: sudo apt install ffmpeg).
-# - Not real time: every frame takes about as long as one photo. 12 frames (3 s at 4 per second) take a few minutes.
-# - Results: out/video_<time>/styled.gif, side_by_side.gif, run.json, log.txt
-#   Look at them on the phone: http://<pi address>:8000/results (while pi_upload.py is running)
-# Styles: none ghibli anime manga cartoon 3d watercolor oil sketch pixel photo cyberpunk
+# Input: a frames folder saved by bundle/pi_upload.py, or a video file (needs ffmpeg).
+# Env: FPS (default 4), SEED, SCALE, DENSITY (as in pi_photo.sh); LOWMEM=1 loads one model at a time
+# (slower) if the run is killed for lack of memory. Each frame takes about as long as one photo.
+# Output: out/video_<time>/styled.gif, side_by_side.gif, run.json, log.txt
 set -o pipefail
 cd "$(dirname "$0")/.."
 if [ -z "$2" ]; then

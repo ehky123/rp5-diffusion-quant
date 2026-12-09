@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
-"""10_mem_sweep.py — [RP5] runs 06_benchmark.py under different cgroup memory limits  (note: not tested yet)
-
-An experiment that measures "how much DRAM this configuration needs to run at full speed". Running it for
-both FP32 and INT8 and plotting latency against the memory budget shows how far quantization lowers the DRAM needed.
+"""10_mem_sweep.py — [RP5] Run 06_benchmark.py under several cgroup memory limits (not tested yet).
 
     python 10_mem_sweep.py --limits 1G 1500M 2G 3G 4G -- \
         --model-dir models/tiny-sd-lcm --unet unet/model.int8-mixed.onnx --threads 4 --tag int8 --low-mem
 
-Requirements
-  - The memory cgroup must be enabled:  cat /sys/fs/cgroup/cgroup.controllers  must list memory.
-    If it does not, add `cgroup_enable=memory` to the end of /boot/firmware/cmdline.txt and reboot.
-  - Running a model larger than the limit needs swap (without it the run ends with OOM, which is itself a result).
-    The results depend strongly on whether the swap is on the SD card or on NVMe, so always state it in the report.
-  - By default it uses sudo systemd-run. With --user it runs in a user-session scope (needs delegation set up).
+Needs the memory cgroup: /sys/fs/cgroup/cgroup.controllers must list memory; if not, append
+cgroup_enable=memory to /boot/firmware/cmdline.txt and reboot. Limits below the model size need swap
+(else OOM); SD-card vs NVMe swap changes the results, so report which. Uses sudo systemd-run, or --user (needs delegation).
 """
 from __future__ import annotations
 
@@ -25,10 +19,10 @@ from pathlib import Path
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--limits", nargs="+", required=True, help="MemoryMax values (e.g. 1G 1500M 2G)")
+    p.add_argument("--limits", nargs="+", required=True, help="MemoryMax values, e.g. 1G 1500M 2G")
     p.add_argument("--swap-max", default="infinity", help="MemorySwapMax (0 = no swap)")
     p.add_argument("--user", action="store_true", help="use systemd-run --user")
-    p.add_argument("rest", nargs=argparse.REMAINDER, help="everything after -- goes to 06_benchmark.py (must include --tag)")
+    p.add_argument("rest", nargs=argparse.REMAINDER, help="args after -- for 06_benchmark.py (must include --tag)")
     args = p.parse_args()
     rest = [a for a in args.rest if a != "--"]
     if "--tag" not in rest:

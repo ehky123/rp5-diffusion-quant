@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
-"""tools/split_shortcut.py — [PC] splits a 1x1 shortcut conv fed by a skip concat into two Convs, one per input part.
+"""tools/split_shortcut.py — [PC] Split each 1x1 shortcut Conv fed by a skip Concat into one Conv per input part.
 
-In the UNet up blocks, conv_shortcut takes Concat(deep features X1, shallow features X2) as input. When the value ranges
-of the two parts differ a lot (sdxs up_blocks.2: ±50 vs ±4), 8-bit quantization with one scale per tensor crushes the
-shallow part (the shortcut problem reported by Q-Diffusion). The rewrite below computes the same thing in FP32, and once
-quantized, each part gets its own scale.
+    Conv(Concat(X1, X2); W, b)  ->  Conv(X1; W[:, :C1], b) + Conv(X2; W[:, C1:])
 
-    Conv(Concat(X1, X2); W, b)  →  Conv(X1; W[:, :C1], b) + Conv(X2; W[:, C1:])
+Same FP32 result and MACs, but each part gets its own INT8 scale: with one per-tensor scale the small-range
+shallow part is crushed (sdxs up_blocks.2: ±50 vs ±4; the Q-Diffusion shortcut problem). The Concat stays (norm1 uses it).
+New nodes: <module path>/Conv (X1, original name), <module path>/Conv_1 (X2), <module path>/Add.
 
-The Concat stays, because another consumer (the norm1 → conv1 path) uses it. The compute (MACs) does not change.
-
-    python tools/split_shortcut.py --model-dir models/sdxs                     # → unet/model.split.onnx
+    python tools/split_shortcut.py --model-dir models/sdxs                     # -> unet/model.split.onnx
     python 03_quantize.py --model-dir models/sdxs --input unet/model.split.onnx --preset full --tag int8-full-split
-
-New node names: the X1 part keeps the original name (<module path>/Conv), the X2 part is <module path>/Conv_1, and the sum is <module path>/Add.
 """
 from __future__ import annotations
 
@@ -29,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 def split_shortcuts(model, pattern: re.Pattern) -> list[dict]:
-    """Splits the matching Convs in place. Returns a record of the changed nodes."""
+    """Split the matching Convs in place; return one record per changed node."""
     import onnx
     from onnx import helper, numpy_helper
 
@@ -83,10 +78,10 @@ def split_shortcuts(model, pattern: re.Pattern) -> list[dict]:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-dir", required=True)
-    p.add_argument("--input", help="input ONNX (relative to model-dir). Default: the unet in meta.json")
-    p.add_argument("--output", help="output ONNX (relative to model-dir). Default: <input folder>/model.split.onnx")
-    p.add_argument("--regex", default=r"conv_shortcut/Conv$", help="regex for the node names of the Convs to split")
-    p.add_argument("--check-samples", type=int, default=4, help="number of calibration samples used to check that the FP32 output is unchanged (0 = skip)")
+    p.add_argument("--input", help="input ONNX, relative to model-dir (default: unet in meta.json)")
+    p.add_argument("--output", help="output ONNX, relative to model-dir (default: model.split.onnx next to input)")
+    p.add_argument("--regex", default=r"conv_shortcut/Conv$", help="node-name regex of the Convs to split")
+    p.add_argument("--check-samples", type=int, default=4, help="calib samples for the FP32 equivalence check (0 = skip)")
     args = p.parse_args()
 
     import onnx

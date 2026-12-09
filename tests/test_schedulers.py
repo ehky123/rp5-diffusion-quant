@@ -1,4 +1,4 @@
-"""Checks that the NumPy samplers match the diffusers schedulers numerically (run on the PC; needs torch/diffusers)."""
+"""Check the NumPy samplers against the diffusers schedulers (PC; needs torch and diffusers)."""
 import os
 import sys
 
@@ -36,7 +36,7 @@ def run_pair(name, ref, steps, pred="epsilon"):
         assert np.allclose(xin, xin_r.numpy(), atol=1e-4), (name, i)
         out = fake_model(xin, int(t))
         x, _ = smp.step(out, i, x, noises[i] if smp.needs_noise(i) else None)
-        # monkeypatch randn_tensor to inject the same noise on the diffusers side
+        # patch randn_tensor so diffusers uses the same step noise
         import diffusers.schedulers.scheduling_euler_ancestral_discrete as ea
         import diffusers.schedulers.scheduling_lcm as lc
 
@@ -65,7 +65,7 @@ def main():
     ref = LatentConsistencyModelPipeline.get_guidance_scale_embedding(None, torch.tensor([7.5]), embedding_dim=256)
     mine = guidance_scale_embedding(7.5, 256)
     print("w-embedding max|diff|:", float(np.abs(ref.numpy() - mine).max()))
-    # a 1-ulp difference in exp() is amplified by w*1000, so differences around 1e-3 are expected
+    # a 1-ulp exp() difference is amplified by w*1000, so ~1e-3 is expected
     assert np.allclose(ref.numpy(), mine, atol=1e-3)
     print("OK")
 

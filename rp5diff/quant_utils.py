@@ -1,7 +1,4 @@
-"""Shared quantization functions (PC only: needs onnx + onnxruntime.quantization).
-
-Used by both 03_quantize.py and 04_sensitivity.py.
-"""
+"""Quantization helpers shared by 03_quantize.py and 04_sensitivity.py (PC only: onnx + onnxruntime.quantization)."""
 from __future__ import annotations
 
 import hashlib
@@ -25,7 +22,7 @@ from .graph_utils import (PRESET_EXCLUDE_KINDS, QUANT_OP_TYPES, consolidate_onnx
 QTYPES = {"qint8": QuantType.QInt8, "quint8": QuantType.QUInt8}
 CALIB_METHODS = {"minmax": CalibrationMethod.MinMax, "percentile": CalibrationMethod.Percentile,
                  "entropy": CalibrationMethod.Entropy}
-# component → calibration subfolder (taesd uses the same inputs as vae_decoder)
+# component -> calibration subfolder (taesd reuses the vae_decoder inputs)
 CALIB_SUBDIR = {"unet": "unet", "text_encoder": "text_encoder", "vae_decoder": "vae_decoder",
                 "taesd_decoder": "vae_decoder", "controlnet": "controlnet", "unet_ctrl": "unet_ctrl"}
 _DTYPE_BYTES = {onnx.TensorProto.FLOAT: 4, onnx.TensorProto.DOUBLE: 8, onnx.TensorProto.FLOAT16: 2,
@@ -33,11 +30,8 @@ _DTYPE_BYTES = {onnx.TensorProto.FLOAT: 4, onnx.TensorProto.DOUBLE: 8, onnx.Tens
                 onnx.TensorProto.UINT8: 1, onnx.TensorProto.BOOL: 1}
 
 
-# --------------------------------------------------------------------------------------
-# Calibration data
-# --------------------------------------------------------------------------------------
 class NpzReader(CalibrationDataReader):
-    """Feeds the npz files saved by 02_collect_calib.py to the ORT calibrator."""
+    """Feeds the 02_collect_calib.py npz files to the ORT calibrator."""
 
     def __init__(self, files, input_names):
         self.files = list(files)
@@ -74,7 +68,7 @@ def calib_files(calib_dir: str | Path, component: str) -> list[Path]:
 
 
 def split_calib(files: list[Path], n_calib: int, n_eval: int, seed: int = 0) -> tuple[list[Path], list[Path]]:
-    """Splits into non-overlapping (calibration, check) sets. Shuffles first so that all timesteps are evenly included."""
+    """Disjoint (calibration, check) split, shuffled first so all timesteps are covered."""
     perm = np.random.default_rng(seed).permutation(len(files))
     n_eval = max(1, min(n_eval, len(files) // 4)) if len(files) >= 4 else 1
     ev = [files[i] for i in sorted(perm[:n_eval])]
@@ -84,11 +78,11 @@ def split_calib(files: list[Path], n_calib: int, n_eval: int, seed: int = 0) -> 
     return [files[i] for i in sorted(rest)], ev
 
 
-# --------------------------------------------------------------------------------------
-# Preprocessing / running / comparing
-# --------------------------------------------------------------------------------------
 def preprocess(src: str | Path, force: bool = False) -> Path:
-    """Preprocessing recommended by ORT (shape inference + basic graph optimization). Caches the result as model.pre.onnx."""
+    """ORT-recommended preprocessing (shape inference + basic optimization), cached as <stem>.pre.onnx.
+
+    Retries with lighter settings; returns src unchanged if all attempts fail.
+    """
     from onnxruntime.quantization.shape_inference import quant_pre_process
 
     src = Path(src)
@@ -129,14 +123,14 @@ def run_on_files(path: str | Path, files: list[Path], threads: int | None = None
     for f in files:
         with np.load(f) as z:
             res = sess.run(None, {k: z[k] for k in names})
-            # for models with several outputs (controlnet), all outputs are concatenated and compared
+            # multi-output models (controlnet): compare all outputs concatenated
             outs.append(res[0] if len(res) == 1 else np.concatenate([r.ravel() for r in res]))
     del sess
     return outs
 
 
 def compare(ref: list[np.ndarray], out: list[np.ndarray]) -> dict:
-    """Error against the FP32 output. Higher SQNR (dB) is better (roughly 6 dB ≈ 1 bit)."""
+    """Error vs the FP32 output: SQNR (dB, higher is better, ~6 dB per bit), relative L2, cosine."""
     a = np.concatenate([r.ravel() for r in ref]).astype(np.float64)
     b = np.concatenate([o.ravel() for o in out]).astype(np.float64)
     noise, sig = float(((a - b) ** 2).sum()), float((a**2).sum())
@@ -147,12 +141,9 @@ def compare(ref: list[np.ndarray], out: list[np.ndarray]) -> dict:
     }
 
 
-# --------------------------------------------------------------------------------------
-# Which layers to keep in FP32
-# --------------------------------------------------------------------------------------
 def select_exclusions(model_path, preset: str, op_types=QUANT_OP_TYPES, extra_kinds=(), regexes=(),
                       sensitivity: str | None = None, top_k: int = 0, sqnr_below: float | None = None):
-    """(list of node names to keep in FP32, summary dict)."""
+    """Returns (node names kept in FP32, node names quantized, summary dict)."""
     m = onnx.load(str(model_path), load_external_data=False)
     q = [(n, b, k) for n, b, k in quantizable_nodes(m) if n.op_type in op_types]
     kinds = set(PRESET_EXCLUDE_KINDS[preset]) | set(extra_kinds)
@@ -162,7 +153,7 @@ def select_exclusions(model_path, preset: str, op_types=QUANT_OP_TYPES, extra_ki
         excl |= {n.name for n, _, _ in q if pat.search(n.name)}
     picked = []
     if sensitivity:
-        groups = json.loads(Path(sensitivity).read_text(encoding="utf-8"))["groups"]  # sorted from the most sensitive
+        groups = json.loads(Path(sensitivity).read_text(encoding="utf-8"))["groups"]  # most sensitive first
         chosen = list(groups[:top_k]) if top_k else []
         if sqnr_below is not None:
             chosen += [g for g in groups if g["sqnr_db"] < sqnr_below and g not in chosen]
@@ -181,13 +172,10 @@ def select_exclusions(model_path, preset: str, op_types=QUANT_OP_TYPES, extra_ki
     return sorted(excl), quantized, summary
 
 
-# --------------------------------------------------------------------------------------
-# Static / dynamic quantization
-# --------------------------------------------------------------------------------------
 def static_quantize(src, dst, files, *, exclude=None, only=None, op_types=QUANT_OP_TYPES, act_type="qint8",
                     weight_type="qint8", per_channel=True, reduce_range=False, calib_method="minmax",
                     percentile=99.999, cache_key="", extra_options=None) -> Path:
-    """Static quantization in QDQ format. Calibration ranges are cached as JSON to speed up repeated runs (sensitivity analysis)."""
+    """Static QDQ quantization; calibration ranges are cached as JSON to speed up repeated runs (sensitivity)."""
     src, dst = Path(src), Path(dst)
     for stale in (dst, dst.with_name(dst.name + ".data")):
         if stale.exists():
@@ -225,7 +213,7 @@ def static_quantize(src, dst, files, *, exclude=None, only=None, op_types=QUANT_
 
 
 def dynamic_quantize(src, dst, *, exclude=None, op_types=QUANT_OP_TYPES, weight_type="qint8") -> Path:
-    """Dynamic quantization: only the weights are INT8 in advance; activation ranges are computed at run time (no calibration, slower than static)."""
+    """Dynamic quantization: INT8 weights, activation ranges at run time (no calibration; slower than static)."""
     src, dst = Path(src), Path(dst)
     for stale in (dst, dst.with_name(dst.name + ".data")):
         if stale.exists():
@@ -243,11 +231,9 @@ def dynamic_quantize(src, dst, *, exclude=None, op_types=QUANT_OP_TYPES, weight_
     return dst
 
 
-# --------------------------------------------------------------------------------------
-# W4 simulation: build an FP32 model whose weights are fake-quantized to a 4-bit grid, then apply INT8 QDQ
-# --------------------------------------------------------------------------------------
+# W4 simulation: fake-quantize FP32 weights to a 4-bit grid, then apply INT8 QDQ.
 def weight_tensor_of(node: onnx.NodeProto, inits: dict) -> tuple[str, int] | None:
-    """(weight initializer name, output-channel axis)."""
+    """(weight initializer name, output-channel axis), or None."""
     if node.op_type == "Conv":
         return (node.input[1], 0) if node.input[1] in inits else None
     if node.op_type == "Gemm":
@@ -264,7 +250,10 @@ def weight_tensor_of(node: onnx.NodeProto, inits: dict) -> tuple[str, int] | Non
 
 
 def _fake_quant(w: np.ndarray, bits: int, axis: int, clip: str):
-    """Per-channel symmetric uniform quantization → dequantization. With clip='mse', searches each channel for the clipping ratio with the lowest MSE."""
+    """Per-channel symmetric fake quantization; clip='mse' picks each channel's lowest-MSE clip ratio.
+
+    Returns (dequantized weights, squared error, signal energy).
+    """
     qmax = 2 ** (bits - 1) - 1
     wm = np.moveaxis(w, axis, 0)
     shp = wm.shape
@@ -314,7 +303,7 @@ def fake_quant_weights(src, dst, node_names, bits: int = 4, clip: str = "mse") -
 
 
 def effective_size_mb(model_path, quantized: set[str], w4: set[str] = frozenset()) -> dict:
-    """Theoretical weight size (MB), assuming 8 bits (or 4 bits) for quantized layers and the original dtype for the rest."""
+    """Theoretical weight size (MB): 8 bits (4 for w4) for quantized layers, original dtype for the rest."""
     m = onnx.load(str(model_path), load_external_data=False)
     inits = {i.name: i for i in m.graph.initializer}
     total = sum(int(np.prod(t.dims)) * _DTYPE_BYTES.get(t.data_type, 4) for t in m.graph.initializer)

@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
-# [RP5, 2GB] Text -> image with the INT8 UNet. All messages are in English.
-#
-#   bash bundle/pi_draw.sh "A ironman mark42 standing alone"
-#   bash bundle/pi_draw.sh "a red fox in a snowy forest" ghibli        # 2nd argument: style
-#   SEED=3 bash bundle/pi_draw.sh "a red fox in a snowy forest"        # another image of the same prompt
-#
-# Styles: none ghibli anime manga cartoon 3d watercolor oil sketch pixel photo cyberpunk
+# [RP5, 2GB] Text -> image with the INT8 UNet.
+#   bash bundle/pi_draw.sh "a red fox in a snowy forest" ghibli     # 2nd argument: style (default none)
+#   SEED=3 bash bundle/pi_draw.sh "a red fox in a snowy forest"     # another image of the same prompt
 set -o pipefail
 cd "$(dirname "$0")/.."
 if [ -z "$1" ]; then

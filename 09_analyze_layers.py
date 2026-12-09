@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""09_analyze_layers.py — [PC/RP5] measured per-layer times × static features (MACs, weight and activation sizes)
+"""09_analyze_layers.py — [PC/RP5] Join measured per-layer times with static features (MACs, weight/output bytes).
 
-Matches the <tag>.unet.layers.csv written by 06_benchmark.py --profile with the ONNX graph by module name.
-  1) time taken by Conv/MatMul/Gemm in one UNet run vs the rest (normalizations, activation functions, Q/DQ boundaries)
-  2) FP32 → INT8 speed-up per kind (to be set next to the sensitivity ranking when choosing the mixed precision)
-  3) fits the simple model  time ≈ a·MACs + b·(weight + output bytes)  to estimate the shares of the "compute term / memory-movement term"
+Reads <tag>.unet.layers.csv from 06_benchmark.py --profile and reports: Conv/MatMul/Gemm time vs the rest,
+FP32 -> INT8 speed-up per layer kind, and a fit of  time ≈ a·MACs + b·(weight + output bytes).
 
     python 09_analyze_layers.py --model models/tiny-sd-lcm/unet/model.onnx \
         --fp32 results/fp32.unet.layers.csv --int8 results/int8-mixed.unet.layers.csv --out results/layer_table.csv
@@ -24,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rp5diff.graph_utils import layer_features, scope_of  # noqa: E402
 from rp5diff.profiling import read_layers_csv  # noqa: E402
 
-# runtime ops where the multiply-accumulates actually happen (FP32 / integer kernels / dynamic quantization)
+# runtime ops that do the multiply-accumulates (FP32, integer and dynamic-quantization kernels)
 MAC_OPS = {"Conv", "FusedConv", "MatMul", "FusedMatMul", "Gemm", "FusedGemm", "QLinearConv", "QLinearMatMul",
            "QGemm", "ConvInteger", "MatMulInteger", "MatMulIntegerToFloat", "DynamicQuantizeMatMul"}
 INT_OPS = {"QLinearConv", "QLinearMatMul", "QGemm", "ConvInteger", "MatMulInteger", "MatMulIntegerToFloat",
@@ -39,7 +37,7 @@ def tensor_scope_map(model_path: str) -> dict[str, str]:
 
 
 def resolve_scope(row: dict, feats: dict, tmap: dict) -> str | None:
-    """Runtime node → module path. Also handles names that ORT changed, e.g. to '<output tensor>_nchwc' in a layout transform."""
+    """Map a runtime node to its module path, also when ORT renamed it (e.g. '<output tensor>_nchwc')."""
     if row["scope"] in feats:
         return row["scope"]
     name = row["node"]
@@ -54,9 +52,9 @@ def resolve_scope(row: dict, feats: dict, tmap: dict) -> str | None:
 
 def aggregate(csv_path: str, feats: dict, tmap: dict):
     rows = read_layers_csv(csv_path)
-    mod = defaultdict(float)  # scope → time in MAC ops (ms)
+    mod = defaultdict(float)  # scope -> ms in MAC ops
     is_int = defaultdict(bool)
-    other = defaultdict(float)  # op → ms (not a MAC op, or no module found)
+    other = defaultdict(float)  # op -> ms (non-MAC op or no module found)
     total = 0.0
     for r in rows:
         total += r["ms_per_call"]
@@ -98,9 +96,9 @@ def fit(table: list[dict], key: str) -> dict | None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--model", required=True, help="FP32 ONNX with normalized node names (e.g. <model-dir>/unet/model.onnx)")
+    p.add_argument("--model", required=True, help="FP32 ONNX with normalized node names (<model-dir>/unet/model.onnx)")
     p.add_argument("--fp32", required=True, help="layers.csv of the FP32 run")
-    p.add_argument("--int8", help="layers.csv of the quantized run (optional)")
+    p.add_argument("--int8", help="layers.csv of the quantized run")
     p.add_argument("--out", default="layer_table.csv")
     args = p.parse_args()
 

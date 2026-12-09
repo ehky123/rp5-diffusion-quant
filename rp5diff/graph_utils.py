@@ -1,12 +1,9 @@
-"""ONNX graph utilities (need only onnx, not torch).
+"""ONNX graph utilities (onnx only, no torch).
 
-Main idea
-- Right after export, every node name is rewritten as ``<module path>/<OpType>``.
-  e.g. ``down_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q/MatMul``
-  → layers can be selected with the same rules whichever exporter was used (legacy (TorchScript) or dynamo),
-    and Netron or an ORT profile shows at once which block a node belongs to.
-- ``scope_of(name)`` = the part before the first ``/``. The module path survives suffixes such as
-  ``.../MatMulAddFusion`` that ORT preprocessing appends.
+Right after export every node is renamed ``<module path>/<OpType>``
+(e.g. ``down_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q/MatMul``), so layer rules work the same for the
+legacy and dynamo exporters, and Netron / ORT profiles show each node's block. ``scope_of(name)`` is the part before
+the first ``/``, so it survives suffixes ORT preprocessing appends (e.g. ``/MatMulAddFusion``).
 """
 from __future__ import annotations
 
@@ -23,13 +20,9 @@ import onnx
 QUANT_OP_TYPES = ("Conv", "MatMul", "Gemm")
 _EXTERNAL_THRESHOLD = int(1.8 * 1024**3)  # a little below the 2 GB protobuf limit
 
-# --------------------------------------------------------------------------------------
-# Saving / size
-# --------------------------------------------------------------------------------------
-
 
 def onnx_total_size(path: str | Path) -> int:
-    """Size of model.onnx plus its external data file (if any)."""
+    """Size of the .onnx file plus its ``.data`` file, if any."""
     path = Path(path)
     size = path.stat().st_size
     data = path.with_name(path.name + ".data")
@@ -44,14 +37,14 @@ def uses_external_data(path: str | Path) -> bool:
 
 
 def save_onnx(model: onnx.ModelProto, dst: str | Path) -> bool:
-    """Saves large weights to one external ``<name>.data`` file, small models as a single file. Returns whether external data was used."""
+    """Save as one file, or with all weights in ``<name>.data`` above _EXTERNAL_THRESHOLD. Returns True if external."""
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     data_name = dst.name + ".data"
     data_path = dst.with_name(data_name)
     for p in (dst, data_path):
         if p.exists():
-            p.unlink()  # must be deleted: onnx appends to an existing external data file
+            p.unlink()  # onnx appends to an existing external data file
     raw_bytes = sum(len(t.raw_data) for t in model.graph.initializer)
     external = raw_bytes > _EXTERNAL_THRESHOLD
     if external:
@@ -70,11 +63,11 @@ def save_onnx(model: onnx.ModelProto, dst: str | Path) -> bool:
 
 
 def consolidate_onnx(path: str | Path) -> bool:
-    """Merges a model saved with external data but smaller than 2 GB into a single file (easier to copy to the Pi)."""
+    """Merge an external-data model under the threshold into one file (easier to copy to the Pi). True if merged."""
     path = Path(path)
     if not uses_external_data(path) or onnx_total_size(path) > _EXTERNAL_THRESHOLD:
         return False
-    model = onnx.load(str(path))  # loads the external data into memory too
+    model = onnx.load(str(path))  # also loads the external data
     tmp = path.with_name(path.name + ".tmp")
     onnx.save(model, str(tmp))
     path.with_name(path.name + ".data").unlink()
@@ -82,13 +75,8 @@ def consolidate_onnx(path: str | Path) -> bool:
     return True
 
 
-# --------------------------------------------------------------------------------------
-# Node-name normalization
-# --------------------------------------------------------------------------------------
-
-
 def _scope_from_metadata(node: onnx.NodeProto) -> str | None:
-    """dynamo exporter: takes the module path from name_scopes in the metadata."""
+    """dynamo exporter: module path from the name_scopes metadata."""
     for p in node.metadata_props:
         if p.key == "pkg.torch.onnx.name_scopes":
             try:
@@ -101,7 +89,7 @@ def _scope_from_metadata(node: onnx.NodeProto) -> str | None:
 
 
 def _scope_from_legacy_name(name: str) -> str | None:
-    """legacy exporter: '/m/down_blocks.0/resnets.0/conv1/Conv' → 'm.down_blocks.0.resnets.0.conv1'."""
+    """legacy exporter: '/m/down_blocks.0/resnets.0/conv1/Conv' -> 'm.down_blocks.0.resnets.0.conv1'."""
     if not name.startswith("/"):
         return None
     parts = [p for p in name.split("/") if p]
@@ -109,7 +97,7 @@ def _scope_from_legacy_name(name: str) -> str | None:
 
 
 def normalize_node_names(model: onnx.ModelProto, wrapper_attr: str = "m") -> int:
-    """Renames every node to '<module path>/<OpType>[_k]'. Returns the number of nodes whose module path was found."""
+    """Rename every node to '<module path>/<OpType>[_k]'; returns how many had a module path."""
     used: Counter = Counter()
     found = 0
     prefix = wrapper_attr + "."
@@ -138,10 +126,6 @@ def scope_of(node_or_name) -> str:
     return name.split("/", 1)[0]
 
 
-# --------------------------------------------------------------------------------------
-# Layer classification (the basis of the mixed-precision presets)
-# --------------------------------------------------------------------------------------
-
 _BLOCK_RE = re.compile(r"((?:down_blocks|up_blocks)\.\d+|mid_block)")
 
 
@@ -152,19 +136,11 @@ def const_tensor_names(graph: onnx.GraphProto) -> set[str]:
 
 
 def classify_node(node: onnx.NodeProto, consts: set[str]) -> tuple[str, str]:
-    """Returns (block, kind). Nodes that are not quantization targets (Conv/MatMul/Gemm) get kind='-'.
+    """(block, kind) of a Conv/MatMul/Gemm node; other ops give ("-", "-").
 
-    kind:
-      attn_matmul   : MatMul without weights (Q·Kᵀ, softmax(A)·V), an activation × activation product. Most sensitive to 8 bits
-      time_emb      : timestep embedding path (time_embedding, time_emb_proj, cond_proj)
-      io_conv       : input/output conv (conv_in / conv_out / post_quant_conv)
-      attn_self     : to_q/to_k/to_v/to_out of self-attention
-      attn_cross    : to_q/to_k/to_v/to_out of cross-attention
-      attn_ff       : feed-forward of a transformer block
-      attn_proj     : proj_in / proj_out of Transformer2DModel
-      res_conv      : conv1/conv2/shortcut of a ResNet block
-      resample      : down/upsampler conv
-      other         : everything else (the text encoder's linear layers, etc.)
+    kind: attn_matmul (weightless MatMul, Q K^T and softmax V; most 8-bit sensitive), time_emb (timestep embedding
+    path), io_conv (conv_in/conv_out/post_quant_conv), attn_self / attn_cross (to_q/k/v/out), attn_ff (feed-forward),
+    attn_proj (proj_in/out), res_conv (ResNet convs), resample (down/upsamplers), other (e.g. text encoder linears).
     """
     if node.op_type not in QUANT_OP_TYPES:
         return ("-", "-")
@@ -195,7 +171,7 @@ def classify_node(node: onnx.NodeProto, consts: set[str]) -> tuple[str, str]:
     return (block, "other")
 
 
-# Presets: the set of kinds to keep in FP32
+# kinds kept in FP32 by each preset
 PRESET_EXCLUDE_KINDS = {
     "full": set(),
     "mixed": {"attn_matmul", "time_emb", "io_conv"},
@@ -214,17 +190,12 @@ def quantizable_nodes(model: onnx.ModelProto) -> list[tuple[onnx.NodeProto, str,
 
 
 def group_nodes(model: onnx.ModelProto, group_by: str = "kind") -> dict[str, list[str]]:
-    """Grouping for the sensitivity analysis. group_by: kind | block | block_kind"""
+    """Node names grouped for sensitivity analysis; group_by: kind | block | block_kind."""
     groups: dict[str, list[str]] = defaultdict(list)
     for n, block, kind in quantizable_nodes(model):
         key = {"kind": kind, "block": block, "block_kind": f"{block}:{kind}"}[group_by]
         groups[key].append(n.name)
     return dict(groups)
-
-
-# --------------------------------------------------------------------------------------
-# MACs estimate (which layers hold how much of the compute → what is worth quantizing)
-# --------------------------------------------------------------------------------------
 
 
 def _shape_table(model: onnx.ModelProto) -> dict[str, list[int]]:
@@ -238,11 +209,11 @@ def _shape_table(model: onnx.ModelProto) -> dict[str, list[int]]:
 
 
 def estimate_macs(model_path: str | Path) -> dict[str, float]:
-    """Estimates multiply-accumulates (MACs) per Conv/MatMul/Gemm node. 0 when the shape is unknown."""
+    """MACs per Conv/MatMul/Gemm node (0 when a shape is unknown)."""
     model_path = Path(model_path)
     model = onnx.load(str(model_path), load_external_data=False)
     if len(model.graph.value_info) < len(model.graph.node) // 4:
-        # if shape information is missing, run onnx shape inference on disk
+        # little shape info: run onnx shape inference on disk
         with tempfile.TemporaryDirectory(dir=str(model_path.parent)) as td:
             tmp = Path(td) / "shape.onnx"
             try:
@@ -280,10 +251,9 @@ def estimate_macs(model_path: str | Path) -> dict[str, float]:
 
 
 def layer_features(model_path: str | Path) -> dict[str, dict]:
-    """Static features per module (scope): MACs, weight bytes (FP32), output activation bytes, kind/block.
+    """Static per-scope features: MACs, FP32 weight bytes, output bytes, kind, block, ops.
 
-    Joined by scope name with the measured per-layer times from 06_benchmark.py --profile
-    to fit the model "time ≈ compute term + memory-movement term" (09_analyze_layers.py).
+    09_analyze_layers.py joins them by scope with 06_benchmark.py --profile times to fit time ~ compute + memory.
     """
     model_path = Path(model_path)
     macs = estimate_macs(model_path)

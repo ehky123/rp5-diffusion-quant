@@ -1,21 +1,13 @@
 #!/usr/bin/env python3
-"""02_collect_calib.py — [PC] runs the FP32 ONNX pipeline for real to collect calibration inputs
+"""[PC] Run the FP32 ONNX pipeline on calibration prompts and save each model's inputs for static PTQ.
 
-Static quantization (PTQ) needs "the range of the values that reach each layer in real inference". The
-activation distribution of a diffusion UNet changes with the timestep, so the pipeline is run with the
-sampler and step count that will actually be used, and the UNet inputs of every step are saved.
-(The text encoder and VAE decoder inputs are saved too.)
+UNet activations depend on the timestep, so run with the sampler/steps you will deploy.
+Keep the prompts disjoint from prompts/eval.txt.
 
-    python 02_collect_calib.py --model-dir models/tiny-sd-lcm --prompts prompts/calib.txt
+    python 02_collect_calib.py --model-dir models/sdxs             # -> calib/{unet,text_encoder,vae_decoder}/*.npz
+    python 02_collect_calib.py --model-dir models/sdxs --control   # -> calib_ctrl/{controlnet,unet_ctrl}/*.npz
 
-Output: <model-dir>/calib/{unet,text_encoder,vae_decoder}/NNNNN.npz
-Note: always use prompts different from the evaluation prompts (prompts/eval.txt).
-
-For ControlNet (--control): for each prompt, makes one picture in FP32, uses its outlines as the condition
-image, and saves the inputs of controlnet and unet_ctrl. Prompt templates (style) and conditioning scales alternate.
-
-    python 02_collect_calib.py --model-dir models/sdxs --control
-    Output: <model-dir>/calib_ctrl/{controlnet,unet_ctrl}/NNNNN.npz
+--control: each prompt's FP32 image supplies the outline condition; styles and scales cycle per prompt.
 """
 from __future__ import annotations
 
@@ -83,13 +75,13 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     gen.add_pipeline_args(p)
     p.add_argument("--prompts", default=str(Path(__file__).resolve().parent / "prompts" / "calib.txt"))
-    p.add_argument("--num-prompts", type=int, default=0, help="use only the first N prompts (0 = all)")
+    p.add_argument("--num-prompts", type=int, default=0, help="first N prompts only (0 = all)")
     p.add_argument("--steps", type=int)
     p.add_argument("--guidance", type=float)
     p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"])
     p.add_argument("--seed", type=int, default=1000, help="prompt i uses seed+i")
-    p.add_argument("--out", help="default: <model-dir>/calib (<model-dir>/calib_ctrl with --control)")
-    p.add_argument("--control", action="store_true", help="collect the inputs of the ControlNet path (controlnet, unet_ctrl)")
+    p.add_argument("--out", help="default: <model-dir>/calib (calib_ctrl with --control)")
+    p.add_argument("--control", action="store_true", help="collect controlnet/unet_ctrl inputs instead")
     p.add_argument("--control-scales", type=float, nargs="+", default=[0.6, 0.8, 1.0])
     p.add_argument("--control-styles", nargs="+", default=["none", "ghibli", "anime", "watercolor"])
     args = p.parse_args()
@@ -126,7 +118,7 @@ def main() -> None:
         lat = res.latents
         th, tw = vae_in.shape[2], vae_in.shape[3]
         if isinstance(th, int) and isinstance(tw, int) and (th < lat.shape[2] or tw < lat.shape[3]):
-            lat = lat[:, :, :th, :tw]  # for a tiled decoder: save only the top-left tile
+            lat = lat[:, :, :th, :tw]  # tiled decoder: keep only the top-left tile
         np.savez(dirs["vae_decoder"] / f"{i:05d}.npz", **{vae_in.name: lat.astype(np.float32)})
         print(f"[{i + 1}/{len(prompts)}] unet samples so far {counter['unet']}  ({time.time() - t0:.0f}s)  {prompt[:60]}",
               flush=True)

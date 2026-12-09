@@ -1,15 +1,8 @@
 #!/usr/bin/env python3
-"""01_export_onnx.py — [run on the PC] diffusers model → fixed-shape ONNX
+"""[PC] Export a diffusers SD1.x/2.x model to fixed-shape ONNX, tokenizer.json and meta.json for the Pi.
 
-Exports text_encoder / unet / vae_decoder (/ taesd_decoder) as separate ONNX files and
-saves tokenizer.json and meta.json with them, so that the Pi (RP5) can run them without torch.
-
-Examples:
     python 01_export_onnx.py --list
-    python 01_export_onnx.py --preset tiny-sd-lcm --out models/tiny-sd-lcm
-    python 01_export_onnx.py --preset sd15-lcm   --out models/sd15-lcm --height 512 --width 512
-    python 01_export_onnx.py --repo Lykon/dreamshaper-8 --lora latent-consistency/lcm-lora-sdv1-5 \
-        --sampler lcm --steps 4 --guidance 1.0 --out models/ds8-lcm
+    python 01_export_onnx.py --preset sdxs            # -> models/sdxs
 """
 from __future__ import annotations
 
@@ -25,11 +18,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# Candidate model presets ------------------------------------------------------------
-# sampler/steps/guidance are the default inference settings each model was made for;
-# they can be overridden at generation time.
+# sampler/steps/guidance: each model's intended defaults, written to meta.json (overridable at generation time).
 PRESETS: dict[str, dict] = {
-    # --- FP32 baselines (to find the bottlenecks): plain SD, 2 UNet calls per step because of CFG ---
+    # multi-step with CFG (2 UNet calls per step)
     "sd15": dict(repo="stable-diffusion-v1-5/stable-diffusion-v1-5", sampler="euler", steps=20, guidance=7.5,
                  note="Original SD 1.5 (UNet 860M). A 'slow baseline' on the RP5"),
     "tiny-sd": dict(repo="segmind/tiny-sd", sampler="euler", steps=20, guidance=7.5,
@@ -38,14 +29,14 @@ PRESETS: dict[str, dict] = {
                      note="Fewer blocks removed than in tiny-sd"),
     "bk-sdm-tiny": dict(repo="nota-ai/bk-sdm-tiny", sampler="euler", steps=20, guidance=7.5,
                         note="Original BK-SDM-Tiny (Nota AI)"),
-    # --- few-step (4-8 steps, no CFG → 1 UNet call per step) ---
+    # few-step, no CFG (1 UNet call per step)
     "sd15-lcm": dict(repo="stable-diffusion-v1-5/stable-diffusion-v1-5", lora="latent-consistency/lcm-lora-sdv1-5",
                      sampler="lcm", steps=4, guidance=1.0, note="SD1.5 with LCM-LoRA merged into the weights"),
     "lcm-dreamshaper": dict(repo="SimianLuo/LCM_Dreamshaper_v7", sampler="lcm", steps=4, guidance=8.0,
                             note="Official LCM distilled model (guidance enters as a w-embedding)"),
     "tiny-sd-lcm": dict(repo="akameswa/lcm-tiny-sd", sampler="lcm", steps=4, guidance=1.0,
                         note="tiny-sd with its own LCM-LoRA merged (community upload by an individual; check the quality yourself)"),
-    # --- 1-step ---
+    # 1-step
     "sd-turbo": dict(repo="stabilityai/sd-turbo", sampler="euler", steps=1, guidance=0.0,
                      note="ADD distillation of SD2.1. 1-4 steps. Larger, because the text encoder is OpenCLIP ViT-H"),
     "sdxs": dict(repo="IDKiro/sdxs-512-dreamshaper", sampler="euler", steps=1, guidance=0.0,
@@ -58,28 +49,28 @@ DEFAULT_TAESD = "madebyollin/taesd"  # tiny decoder shared by SD1.x / SD2.x late
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--list", action="store_true", help="print the preset list and exit")
-    p.add_argument("--preset", choices=sorted(PRESETS), help="candidate model preset")
-    p.add_argument("--repo", help="HF repo id or local diffusers directory (instead of the preset, or overriding it)")
-    p.add_argument("--out", help="output directory (default: models/<preset>)")
+    p.add_argument("--list", action="store_true", help="list presets and exit")
+    p.add_argument("--preset", choices=sorted(PRESETS), help="model preset")
+    p.add_argument("--repo", help="HF repo id or local diffusers dir (overrides the preset's)")
+    p.add_argument("--out", help="output dir (default: models/<preset or repo name>)")
     p.add_argument("--height", type=int, default=512)
     p.add_argument("--width", type=int, default=512)
-    p.add_argument("--lora", help="LoRA repo/path to merge into the UNet (e.g. latent-consistency/lcm-lora-sdv1-5)")
-    p.add_argument("--lora-weight-name", help="LoRA file name, when the repo has several")
+    p.add_argument("--lora", help="LoRA repo/path to merge into the UNet")
+    p.add_argument("--lora-weight-name", help="LoRA file name if the repo has several")
     p.add_argument("--lora-scale", type=float, default=1.0)
     p.add_argument("--taesd", default=DEFAULT_TAESD,
-                   help=f"Tiny AutoEncoder repo to export as well (default {DEFAULT_TAESD}; 'none' skips it)")
+                   help=f"TAESD repo to export too (default {DEFAULT_TAESD}; 'none' = skip)")
     p.add_argument("--vae-latent-size", type=int, default=0,
-                   help="export the VAE decoder for this (square) latent size -> the pipeline then decodes in tiles. 0 = same as the UNet")
+                   help="square latent size of the decoders; smaller than the UNet's = tiled decode (0 = same)")
     p.add_argument("--components", nargs="+", default=["text_encoder", "unet", "vae_decoder", "taesd_decoder"],
                    choices=["text_encoder", "unet", "vae_decoder", "taesd_decoder"])
-    p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"], help="override the default sampler in meta.json")
-    p.add_argument("--steps", type=int, help="override the default number of steps in meta.json")
-    p.add_argument("--guidance", type=float, help="override the default guidance scale in meta.json")
+    p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"], help="override the meta.json default")
+    p.add_argument("--steps", type=int, help="override the meta.json default")
+    p.add_argument("--guidance", type=float, help="override the meta.json default")
     p.add_argument("--exporter", choices=["auto", "dynamo", "legacy"], default="auto",
-                   help="torch.onnx exporter. auto: dynamo for torch>=2.9, legacy (TorchScript) otherwise")
+                   help="auto = dynamo on torch>=2.9, else legacy; falls back to the other on failure")
     p.add_argument("--opset", type=int, default=0, help="0 = exporter default (dynamo 18 / legacy 17)")
-    p.add_argument("--no-verify", action="store_true", help="skip the check that compares ORT outputs with torch outputs")
+    p.add_argument("--no-verify", action="store_true", help="skip the ORT-vs-torch output check")
     return p.parse_args()
 
 
@@ -90,9 +81,7 @@ def print_presets() -> None:
         print(f"{k:<16} {repo:<46} {v['sampler']:<7} {v['steps']:>5} {v['guidance']:>4}  {v.get('note', '')}")
 
 
-# --------------------------------------------------------------------------------------
-# Export wrappers (the attribute name 'm' is removed when node names are normalized)
-# --------------------------------------------------------------------------------------
+# Export wrappers. Keep the wrapped module in attribute 'm': normalize_node_names strips that prefix.
 def build_wrappers():
     import torch
 
@@ -121,7 +110,7 @@ def build_wrappers():
             return self.m(sample, timestep, encoder_hidden_states, timestep_cond=timestep_cond, return_dict=False)[0]
 
     class VaeDecoderWrapper(torch.nn.Module):
-        """Takes the UNet latent as is and outputs a [-1,1] image (scaling/shift are inside the graph)."""
+        """UNet latent in, [-1, 1] image out; scaling/shift are inside the graph."""
 
         def __init__(self, m):
             super().__init__()
@@ -170,7 +159,7 @@ def torch_export(module, args, input_names, output_names, raw_path: Path, export
 
 def export_component(name, module, args, input_names, output_names, dst: Path, exporter: str, opset: int,
                      verify: bool) -> dict:
-    """ONNX export → normalize node names → save → (optional) numerical check with ORT."""
+    """Export (falling back to the other exporter), normalize node names, save, optionally check with ORT."""
     import onnx
     import torch
 
@@ -198,7 +187,7 @@ def export_component(name, module, args, input_names, output_names, dst: Path, e
                     f.unlink()
         if used is None:
             raise RuntimeError(f"{name} export failed") from last_err
-        model = onnx.load(str(raw))  # loads the external data too
+        model = onnx.load(str(raw))
         scoped = normalize_node_names(model, wrapper_attr="m")
         external = save_onnx(model, dst)
         n_nodes = len(model.graph.node)
@@ -228,12 +217,12 @@ def export_component(name, module, args, input_names, output_names, dst: Path, e
 
 
 def save_tokenizer(tokenizer, out_dir: Path, repo: str) -> None:
-    """Makes sure there is a tokenizer.json that the tokenizers library alone can read."""
+    """Save the tokenizer, making sure tokenizer.json (readable by `tokenizers` alone) exists."""
     tdir = out_dir / "tokenizer"
     tokenizer.save_pretrained(str(tdir))
     if (tdir / "tokenizer.json").exists():
         return
-    # older transformers versions save a slow CLIPTokenizer → convert it to the fast one
+    # older transformers save a slow CLIPTokenizer: convert it to the fast one
     from transformers import CLIPTokenizerFast
 
     try:
@@ -375,7 +364,7 @@ def main() -> None:
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prev_meta = {}
-    if (out_dir / "meta.json").exists():  # keep the existing entries when only some components are re-exported
+    if (out_dir / "meta.json").exists():  # keep entries of components not re-exported this time
         prev_meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
         meta["components"] = dict(prev_meta.get("components", {}))
 

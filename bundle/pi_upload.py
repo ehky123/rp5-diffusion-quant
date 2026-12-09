@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
-"""[RP5] Receive photos and short videos from a phone over Wi-Fi, and show the results. Standard library only.
+"""[RP5] Receive photos and short videos from a phone over Wi-Fi and show the results (standard library only).
 
-    python bundle/pi_upload.py            # then open the printed address in the phone's browser
+    python bundle/pi_upload.py            # then open the printed address on the phone (same Wi-Fi)
     python bundle/pi_upload.py --port 8000 --dir photos
 
-The phone and the Pi must be on the same Wi-Fi.
-- Photo: the page shrinks it to a JPEG (longest side 1280 px) in the phone browser, so HEIC photos also arrive as JPEG.
-  Saved as photos/phone_<time>.jpg
-- Video: the phone browser takes frames from the first seconds of the clip (default 4 per second, 3 seconds) and
-  sends them as JPEGs, so the Pi needs no video decoder. Saved as photos/video_<time>/frame_000.jpg ...
-  If the phone browser cannot read the video, the page sends the video file itself (photos/video_<time>.<ext>);
-  12_video_style.py then needs ffmpeg on the Pi (sudo apt install ffmpeg).
-- Results: http://<pi>:<port>/results shows the newest pictures and animations in out/.
-Stop with Ctrl+C.
+Photo: the phone browser converts it to JPEG, longest side 1280 px (so HEIC works) -> photos/phone_<time>.jpg
+Video: the phone browser sends JPEG frames (4 per second, first 3 s), so the Pi needs no video decoder
+       -> photos/video_<time>/frame_000.jpg ...; if it cannot read the clip it sends the file itself
+       (photos/video_<time>.<ext>), and 12_video_style.py then needs ffmpeg.
+Results: http://<pi>:<port>/results shows the newest images in out/.
 """
 from __future__ import annotations
 
@@ -324,7 +320,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--dir", default="photos", help="folder for received photos and videos")
-    p.add_argument("--out", default="out", help="folder whose pictures the results page shows")
+    p.add_argument("--out", default="out", help="folder shown on the results page")
     args = p.parse_args()
     try:
         srv = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(Path(args.dir), Path(args.out)))

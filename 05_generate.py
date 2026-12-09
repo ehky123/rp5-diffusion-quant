@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
-"""05_generate.py - [RP5 / PC] generate images with ONNX Runtime (no torch needed)
+"""[Pi/PC] Generate images with ONNX Runtime (no torch).
 
-Text to image:
-    python 05_generate.py --model-dir models/sdxs --prompt "a corgi on the beach"
-    python 05_generate.py --model-dir models/sdxs --unet unet/model.int8-mixed-xup2sc.onnx \
-        --prompt "a red fox in a snowy forest" --style ghibli --threads 4 --low-mem --no-arena --out fox.png
-
-Photo to image (the photo gives the outlines, the prompt gives the content and the style):
+    python 05_generate.py --model-dir models/sdxs --prompt "a corgi on the beach" --threads 4 --low-mem
     python 05_generate.py --model-dir models/sdxs --photo photos/me.jpg \
-        --prompt "a man sitting at a desk" --style ghibli --out me_ghibli.png
-
-Messages are printed in English only (the Raspberry Pi console cannot show Korean).
+        --prompt "a man sitting at a desk" --style ghibli    # photo gives the outlines, prompt the content/style
 """
+# Keep console messages in English: the Pi console cannot show Korean.
 from __future__ import annotations
 
 import argparse
@@ -24,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rp5diff.pipeline import OnnxTxt2Img  # noqa: E402
 from rp5diff.sysmon import peak_rss_mb  # noqa: E402
 
-# Prompt templates. {p} is replaced by what the user typed (the same approach as the style templates of the SDXS demo)
+# Prompt templates; {p} = the user's prompt (same scheme as the SDXS demo's styles).
 STYLES = {
     "none": "{p}",
     "ghibli": "anime artwork {p} . studio ghibli style, anime style, key visual, vibrant, highly detailed",
@@ -52,7 +46,7 @@ def add_pipeline_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--vae-decoder", help="VAE decoder ONNX, or 'taesd_decoder'")
     p.add_argument("--controlnet", help="ControlNet ONNX for --photo (default: meta.json)")
     p.add_argument("--unet-ctrl", help="UNet with ControlNet inputs for --photo (default: meta.json)")
-    p.add_argument("--threads", type=int, default=None, help="intra-op threads (4 on the RP5)")
+    p.add_argument("--threads", type=int, default=None, help="intra-op threads (4 on the Pi)")
     p.add_argument("--low-mem", action="store_true", help="load one model at a time (lower peak memory)")
     p.add_argument("--no-arena", action="store_true", help="disable the ORT CPU memory arena (lower RSS)")
     p.add_argument("--opt-level", default="all", choices=["disable", "basic", "extended", "all"])
@@ -77,15 +71,15 @@ def main() -> None:
     p.add_argument("--guidance", type=float)
     p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"])
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--num-images", type=int, default=1, help="make several images with seed, seed+1, ...")
+    p.add_argument("--num-images", type=int, default=1, help="images to make (seeds seed, seed+1, ...)")
     p.add_argument("--out", default="out.png")
     p.add_argument("--style", default="none", choices=sorted(STYLES), help="prompt template (see STYLES)")
-    p.add_argument("--photo", help="input photo: its outlines guide the image (needs controlnet + unet_ctrl)")
-    p.add_argument("--control-scale", type=float, help="how strongly the outlines are followed (default 0.8)")
+    p.add_argument("--photo", help="input photo whose outlines guide the image (needs controlnet + unet_ctrl)")
+    p.add_argument("--control-scale", type=float, help="outline strength (default 0.8)")
     p.add_argument("--edge-density", type=float, default=0.03, help="max share of outline pixels (busy photos)")
-    p.add_argument("--edge-thick", type=int, default=3, help="outline width in pixels")
-    p.add_argument("--edge-blur", type=float, default=2.0, help="blur before outline detection (larger = fewer lines)")
-    p.add_argument("--no-save-edges", action="store_true", help="do not save the outline image next to the result")
+    p.add_argument("--edge-thick", type=int, default=3, help="outline width (px)")
+    p.add_argument("--edge-blur", type=float, default=2.0, help="blur before edge detection (larger = fewer lines)")
+    p.add_argument("--no-save-edges", action="store_true", help="don't save <out>.input.png (photo | outlines)")
     args = p.parse_args()
 
     out = Path(args.out)

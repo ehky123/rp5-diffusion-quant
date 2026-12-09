@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
-"""04_sensitivity.py — [PC] quantization sensitivity per layer group (the evidence for mixed precision)
+"""[PC] Per-group quantization sensitivity: INT8 one layer group, keep the rest FP32, measure output SQNR.
 
-Method: quantize one group at a time to INT8, keep the rest in FP32, and measure how far the UNet
-output moves from FP32 (SQNR) on samples not used for calibration. The calibration ranges are cached,
-so calibration is not repeated for every group.
+    python 04_sensitivity.py --model-dir models/sdxs                                   # group by kind
+    python 04_sensitivity.py --model-dir models/sdxs --group-by block_kind --cumulative
 
-    python 04_sensitivity.py --model-dir models/tiny-sd-lcm                    # per kind (about 10 groups)
-    python 04_sensitivity.py --model-dir models/tiny-sd-lcm --group-by block
-    python 04_sensitivity.py --model-dir models/tiny-sd-lcm --group-by block_kind --cumulative
-
-Output: <component>/sensitivity.<group-by>.json  (used by 03_quantize.py --sensitivity)
-  - groups     : most sensitive first. Compute share (macs_share) and SQNR of each group
-  - cumulative : (--cumulative) SQNR curve when the groups are quantized one after another, least sensitive first
-                 → the figure "how much of the compute can run in INT8 before the quality breaks down"
+Output: <component>/sensitivity.<group-by>.json for 03_quantize.py --sensitivity: groups (most sensitive first,
+with MACs share and SQNR on held-out samples); --cumulative adds the SQNR curve as groups are added least
+sensitive first.
 """
 from __future__ import annotations
 
@@ -39,7 +33,7 @@ def main() -> None:
     p.add_argument("--act-type", default="qint8", choices=["qint8", "quint8"])
     p.add_argument("--weight-type", default="qint8", choices=["qint8", "quint8"])
     p.add_argument("--no-per-channel", action="store_true")
-    p.add_argument("--cumulative", action="store_true", help="also compute the cumulative quantization curve (twice the time)")
+    p.add_argument("--cumulative", action="store_true", help="also compute the cumulative curve (about 2x time)")
     p.add_argument("--threads", type=int)
     args = p.parse_args()
 
@@ -77,7 +71,7 @@ def main() -> None:
     t0 = time.time()
     print(f"{len(groups)} groups ({args.group_by}), calibration {len(calib)} / check {len(ev)} samples")
     all_nodes = [n for v in groups.values() for n in v]
-    full = measure(all_nodes)  # this call creates the calibration cache
+    full = measure(all_nodes)  # first call also builds the calibration cache reused below
     print(f"  [all quantized] SQNR {full['sqnr_db']:.2f} dB  ({time.time() - t0:.0f}s)")
     rows = []
     for i, (name, nodes) in enumerate(groups.items()):
@@ -86,12 +80,12 @@ def main() -> None:
         rows.append({"name": name, "n_nodes": len(nodes), "macs_share": round(share, 4), **r, "nodes": nodes})
         print(f"  [{i + 1}/{len(groups)}] {name:<34} SQNR {r['sqnr_db']:7.2f} dB  MACs {100 * share:5.1f}%"
               f"  ({time.time() - t0:.0f}s)", flush=True)
-    rows.sort(key=lambda r: r["sqnr_db"])  # most sensitive (= lowest SQNR) first
+    rows.sort(key=lambda r: r["sqnr_db"])  # lowest SQNR (most sensitive) first
 
     cumulative = []
     if args.cumulative:
         acc: list[str] = []
-        for g in reversed(rows):  # least sensitive group first
+        for g in reversed(rows):  # least sensitive first
             acc = acc + g["nodes"]
             r = measure(acc)
             share = sum(macs.get(n, 0.0) for n in acc) / total

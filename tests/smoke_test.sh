@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks in 1-2 minutes, before downloading real models, that the tool chain runs end to end (tiny model with random weights, for the PC).
+# [PC] End-to-end check of the tool chain on tiny random-weight models (1-2 minutes, no downloads).
 #   bash tests/smoke_test.sh [work_dir]
 set -e
 cd "$(dirname "$0")/.."

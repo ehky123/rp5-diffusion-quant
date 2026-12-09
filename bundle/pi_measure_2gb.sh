@@ -1,14 +1,10 @@
 #!/usr/bin/env bash
-# [RP5, 2 GB RAM] sdxs measurements. Differences from pi_measure_sdxs.sh:
-#   - before each configuration, waits until the chip temperature drops to COOL_C or below (to avoid thermal throttling)
-#   - if one configuration dies (out of memory etc.), it moves on to the next one
-#   - sdxs-fp32 and sdxs-fp32-noarena, which run out of memory on 2 GB, are left out. FP32 is tried last, with --low-mem only
-#   - the result folder is results2 (kept apart from results, which was measured while throttled)
-#
+# [RP5, 2GB] sdxs benchmarks. Unlike pi_measure_sdxs.sh: waits until the chip cools to COOL_C before each config
+# (avoids throttling), moves on when one fails (e.g. out of memory), skips the FP32 configs that do not fit in 2 GB
+# (FP32 runs last, --low-mem only), and writes to results2.
 #   bash bundle/pi_measure_2gb.sh 2>&1 | tee measure2_log.txt
-#   COOL_C=55 bash bundle/pi_measure_2gb.sh        # to change the start temperature (default 60)
-#
-# Before starting: reboot (clears the throttling history), a cooler or a fan, the rated power supply (5V 5A), other programs closed.
+#   COOL_C=55 bash bundle/pi_measure_2gb.sh        # start temperature (default 60)
+# First: reboot (clears the throttling flag), cooler or fan, 5V 5A supply, other programs closed.
 cd "$(dirname "$0")/.."
 M=models/sdxs
 OUT=${OUT:-results2}
@@ -45,9 +41,9 @@ if command -v vcgencmd >/dev/null 2>&1; then
   [ "$THR" != "0x0" ] && echo "[WARNING] throttled is not 0x0. Reboot first (sudo reboot), or every result will carry this flag."
 fi
 
-# 1) first the combination that fits this device: UNet INT8 + text encoder INT8
+# 1) the config that fits 2 GB first: INT8 UNet + INT8 text encoder
 run --tag sdxs-int8-mixed-xup2sc-te8 --save-image --unet $INT8 --text-encoder $TE8
-# 2) UNet variants compared (with per-layer profiles)
+# 2) UNet variants (with per-layer profiles)
 run --tag sdxs-int8-mixed-xup2sc --profile --save-image --unet $INT8
 run --tag sdxs-int8-mixed-split --profile --save-image --unet unet/model.int8-mixed-split.onnx
 run --tag sdxs-int8-full-xup2sc --profile --save-image --unet unet/model.int8-full-xup2sc.onnx
@@ -57,7 +53,7 @@ run --tag sdxs-int8-mixed-xup2sc-u8 --profile --unet unet/model.int8-mixed-xup2s
 run --tag sdxs-int8-lowmem --low-mem --unet $INT8
 run --tag sdxs-int8-noarena --no-arena --unet $INT8
 run --tag sdxs-int8-te8-lowmem-noarena --low-mem --no-arena --unet $INT8 --text-encoder $TE8
-# 4) FP32 reference: tried with --low-mem, which loads one model at a time. It can die on 2 GB
+# 4) FP32 reference, --low-mem (one model at a time); may still run out of memory on 2 GB
 run --tag sdxs-fp32-lowmem --low-mem --save-image
 
 echo "########## summary ($OUT/summary.csv) ##########"

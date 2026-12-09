@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# [RP5, 2 GB RAM] pictures for the presentation: makes several INT8 pictures from different prompts.
-#   - the UNet uses the main setting (int8-mixed-xup2sc); the text encoder and the decoder are FP32.
-#     --low-mem --no-arena loads one model at a time to keep memory low.
-#   - the prompts are those of prompts/eval.txt. The numbers (0-23) and seeds match the picture numbers of the
-#     server evaluation, so the pictures can be set next to the server's FP32 pictures (eval/sdxs_split/fp32/NNNN_S.png).
-#   - before each picture, waits until the chip temperature drops to COOL_C or below. If one picture fails, it moves on.
-#
+# [RP5, 2GB] Presentation gallery: INT8 images for several prompts of prompts/eval.txt.
+# Prompt numbers and seeds match the server eval (eval/sdxs_split/fp32/NNNN_S.png) for side-by-side comparison.
+# Waits until the chip cools to COOL_C before each image; a failed image is skipped.
 #   bash bundle/pi_gallery.sh 2>&1 | tee gallery_log.txt
-#   IDX="0 2 3 4" bash bundle/pi_gallery.sh     # to pick other prompts (default: 8 of them)
-#   SEED=1 bash bundle/pi_gallery.sh            # other pictures for the same prompts
+#   IDX="0 2 3 4" SEED=1 bash bundle/pi_gallery.sh     # other prompt numbers / seed
 cd "$(dirname "$0")/.."
 M=models/sdxs
 OUT=${OUT:-gallery}
@@ -32,7 +27,7 @@ wait_cool() {
   done
 }
 
-# list of prompts without comments (#) and blank lines. Number 0 is the first prompt
+# prompts without comment and blank lines; number 0 is the first prompt
 mapfile -t PROMPTS < <(grep -v '^[[:space:]]*#' prompts/eval.txt | grep -v '^[[:space:]]*$')
 mkdir -p "$OUT"
 ok=0; fail=0

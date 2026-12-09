@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""tools/compare_sheet.py — [PC] turns a 07_evaluate.py result folder into a one-page comparison sheet.
+"""tools/compare_sheet.py — [PC] Comparison sheets from a 07_evaluate.py folder, larger than its grid.png.
 
-Columns = variants (the first one is the reference), rows = prompts. Each cell shows the PSNR against the reference.
-Use it to see the images larger than in the grid.png of 07_evaluate.py (384 px by default).
+Columns = variants (first = reference), rows = prompts, each cell labelled with its PSNR vs the reference.
 
-    python tools/compare_sheet.py --eval-dir eval/sdxs                       # several sheets, 6 prompts each
-    python tools/compare_sheet.py --eval-dir eval/sdxs --worst int8-mixed    # the 6 images with the lowest PSNR for that variant
-
-Output: <eval-dir>/sheet_p1.png, sheet_p2.png, ...  or  <eval-dir>/sheet_worst_<variant>.png
+    python tools/compare_sheet.py --eval-dir eval/sdxs                       # sheet_p1.png, sheet_p2.png, ...
+    python tools/compare_sheet.py --eval-dir eval/sdxs --worst int8-mixed    # sheet_worst_int8-mixed.png (lowest PSNR)
 """
 from __future__ import annotations
 
@@ -70,13 +67,13 @@ def make_sheet(eval_dir: Path, names: list[str], jobs: list[tuple[int, int]], pr
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--eval-dir", required=True, help="the --out folder of 07_evaluate.py")
+    p.add_argument("--eval-dir", required=True, help="07_evaluate.py --out folder")
     p.add_argument("--prompts", default=str(Path(__file__).resolve().parent.parent / "prompts" / "eval.txt"))
-    p.add_argument("--variants", nargs="+", help="column order (default: the order in metrics.json). The first one is the reference")
-    p.add_argument("--seed", type=int, default=0, help="seed to use for the paged sheets")
+    p.add_argument("--variants", nargs="+", help="column order, first = reference (default: metrics.json order)")
+    p.add_argument("--seed", type=int, default=0, help="seed for the paged sheets")
     p.add_argument("--rows", type=int, default=6, help="rows per sheet")
     p.add_argument("--thumb", type=int, default=384)
-    p.add_argument("--worst", help="a sheet of only the (prompt, seed) pairs with the lowest PSNR for this variant")
+    p.add_argument("--worst", help="one sheet of this variant's lowest-PSNR (prompt, seed) pairs")
     args = p.parse_args()
 
     eval_dir = Path(args.eval_dir)

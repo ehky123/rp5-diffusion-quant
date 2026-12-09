@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""08_make_video.py — [RP5 / PC] makes a short video (GIF) by latent interpolation  (stretch goal)
+"""08_make_video.py — [RP5 / PC] Short GIF from an image model by latent interpolation.
 
-A real text-to-video model (AnimateLCM etc.) multiplies the UNet work by the number of frames and is very slow on the RP5.
-So this first tries "video from an image model alone": spherical interpolation (slerp) between two noises (seeds),
-optionally with linear interpolation between the embeddings of two prompts, and one image generated per frame.
-The noise injected at each step is the same in every frame, to reduce flicker.
+Slerp between two seeds' noise (and lerp between two prompts' embeddings), one image per frame.
+Every frame uses the same step noise, to reduce flicker.
 
     python 08_make_video.py --model-dir models/sdxs --vae-decoder taesd_decoder \
         --prompt "a red fox in a snowy forest" --prompt2 "a white wolf in a snowy forest" \
@@ -40,15 +38,15 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     gen.add_pipeline_args(p)
     p.add_argument("--prompt", required=True)
-    p.add_argument("--prompt2", help="prompt of the last frame (if not given, only the noise is interpolated)")
+    p.add_argument("--prompt2", help="last-frame prompt (default: interpolate noise only)")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--seed2", type=int, help="seed of the last frame (default: seed+1)")
+    p.add_argument("--seed2", type=int, help="last-frame seed (default: seed+1)")
     p.add_argument("--frames", type=int, default=16)
     p.add_argument("--fps", type=int, default=8)
     p.add_argument("--steps", type=int)
     p.add_argument("--guidance", type=float)
     p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"])
-    p.add_argument("--loop", action="store_true", help="append the frames in reverse so that the GIF plays back and forth")
+    p.add_argument("--loop", action="store_true", help="append reversed frames (play back and forth)")
     p.add_argument("--out", default="out.gif")
     args = p.parse_args()
 

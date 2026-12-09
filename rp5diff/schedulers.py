@@ -1,10 +1,7 @@
-"""NumPy implementations of the few-step samplers (to run on the Raspberry Pi without torch).
+"""NumPy few-step samplers (no torch), numerically matching diffusers (checked by tests/test_schedulers.py).
 
-- LCMSampler   : LCM / LCM-LoRA family (4-8 steps)
-- EulerSampler : SD-Turbo / SDXS (1-4 steps, trailing spacing) and the plain SD baselines (20 steps + CFG)
-
-The formulas are the same as in diffusers' LCMScheduler / EulerDiscreteScheduler /
-EulerAncestralDiscreteScheduler; tests/test_schedulers.py checks that the numbers match.
+LCMSampler   : LCMScheduler; LCM / LCM-LoRA (4-8 steps).
+EulerSampler : Euler(Ancestral)DiscreteScheduler, trailing spacing; SD-Turbo / SDXS (1-4 steps), SD baselines (20 + CFG).
 """
 from __future__ import annotations
 
@@ -90,10 +87,10 @@ class LCMSampler:
 
 
 class EulerSampler:
-    """Euler / Euler-ancestral (timestep_spacing='trailing').
+    """Euler / Euler-ancestral with timestep_spacing='trailing'.
 
-    - With 1 step it returns the x0 prediction as is, which matches the 1-step inference of SD-Turbo / SDXS.
-    - With ancestral=True, noise is injected again at every step (recommended for Turbo with 2-4 steps).
+    One step returns the x0 prediction (SD-Turbo / SDXS 1-step inference). ancestral=True re-injects noise
+    every step (recommended for Turbo at 2-4 steps).
     """
 
     def __init__(self, cfg: dict, ancestral: bool = False):
@@ -160,9 +157,9 @@ def make_sampler(name: str, cfg: dict):
 
 
 def guidance_scale_embedding(w: float, dim: int) -> np.ndarray:
-    """w-embedding of the official LCM distilled models (UNets with time_cond_proj_dim). w = guidance_scale - 1.
+    """LCM w-embedding for UNets with time_cond_proj_dim; w = guidance_scale - 1.
 
-    Computed in float32 on purpose to give the same values as diffusers (sin/cos of large angles are sensitive to precision).
+    Computed in float32 to match diffusers (sin/cos of large angles are precision-sensitive).
     """
     w = np.array([w], dtype=np.float32) * np.float32(1000.0)
     half = dim // 2

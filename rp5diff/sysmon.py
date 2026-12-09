@@ -1,4 +1,4 @@
-"""Helpers to measure memory / temperature / throttling (Raspberry Pi and ordinary Linux/macOS/Windows)."""
+"""Memory, temperature and throttling probes (Raspberry Pi; also runs on other Linux/macOS/Windows hosts)."""
 from __future__ import annotations
 
 import os
@@ -10,7 +10,7 @@ import time
 
 try:
     import psutil
-except ImportError:  # still works without psutil
+except ImportError:  # optional
     psutil = None
 
 
@@ -37,7 +37,7 @@ def peak_rss_mb() -> float:
 
 
 def cpu_temp_c() -> float | None:
-    """SoC temperature (°C). On the Raspberry Pi, thermal_zone0 is the CPU temperature."""
+    """SoC temperature (°C) from thermal_zone0 (the CPU on the Pi)."""
     try:
         with open("/sys/class/thermal/thermal_zone0/temp") as f:
             return int(f.read().strip()) / 1000.0
@@ -54,10 +54,9 @@ def cpu_freq_mhz() -> float | None:
 
 
 def throttled() -> str | None:
-    """Output of `vcgencmd get_throttled`. Anything other than 0x0 means under-voltage/throttling has occurred.
+    """`vcgencmd get_throttled` value; anything but 0x0 means under-voltage or throttling.
 
-    bit0: under-voltage, bit1: frequency capped, bit2: throttled now, bit3: soft temperature limit
-    bit16-19: the states above have occurred at least once since boot
+    Bits 0-3: under-voltage, frequency capped, throttled now, soft temperature limit; bits 16-19: same, since boot.
     """
     try:
         out = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=2).stdout
@@ -93,9 +92,8 @@ def system_info() -> dict:
 
 
 class RssSampler:
-    """Samples RSS periodically in a background thread to measure the peak of each interval.
+    """Background-thread RSS sampler; ORT releases the GIL, so mid-inference peaks are caught.
 
-    ORT releases the GIL during inference, so memory peaks in the middle of inference are caught too.
         with RssSampler() as s:
             ...inference...
         print(s.peak_mb)
@@ -103,7 +101,7 @@ class RssSampler:
 
     def __init__(self, interval: float = 0.05, record: bool = False):
         self.interval = interval
-        self.record = record  # if True, keeps the (time, RSS) series → peak_between() can be used
+        self.record = record  # keep (time, RSS) samples for peak_between()
         self.series: list[tuple[float, float]] = []
         self.peak_mb = 0.0
         self._stop = threading.Event()
@@ -121,13 +119,13 @@ class RssSampler:
             time.sleep(self.interval)
 
     def peak_between(self, t0: float, t1: float) -> float:
-        """Maximum RSS (MB) in the interval [t0, t1] of perf_counter. nan if there are no samples."""
+        """Max RSS (MB) in perf_counter interval [t0, t1]; the nearest sample if none fall inside, nan if no samples."""
         vals = [v for t, v in self.series if t0 <= t <= t1]
         if vals:
             return max(vals)
         if not self.series:
             return float("nan")
-        mid = 0.5 * (t0 + t1)  # if the interval is shorter than the sampling interval, use the nearest sample instead
+        mid = 0.5 * (t0 + t1)  # no sample inside: interval shorter than the sampling period
         return min(self.series, key=lambda tv: abs(tv[0] - mid))[1]
 
     def reset(self):

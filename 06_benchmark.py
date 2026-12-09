@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""06_benchmark.py — [RP5] measures latency, memory and temperature
+"""[Pi] Benchmark latency, memory and SoC temperature/throttling (same prompt and seed, after warmup).
 
-After a warmup, generates N times with the same prompt/seed and records:
-  - UNet time per step, text encoding / VAE decoding time, total (medians)
-  - load time and RSS increase per component, RSS peak per stage (text/UNet/VAE)
-  - SoC temperature, clock, throttling flags (to filter out runs slowed down by heat)
-  - --profile : per-layer times from the ORT profiler → <tag>.<component>.layers.csv (input of 09_analyze_layers.py)
-
-    python 06_benchmark.py --model-dir models/tiny-sd-lcm --threads 4 --tag fp32 --profile
-    python 06_benchmark.py --model-dir models/tiny-sd-lcm --threads 4 --tag int8-mixed \
+    python 06_benchmark.py --model-dir models/sdxs --threads 4 --tag fp32
+    python 06_benchmark.py --model-dir models/sdxs --threads 4 --tag int8-mixed \
         --unet unet/model.int8-mixed.onnx --vae-decoder taesd_decoder --profile
 
-Output: results/<tag>.json, results/summary.csv (rows accumulate, one per line → report tables)
+Output: results/<tag>.json, one row appended to results/summary.csv; --profile adds per-layer
+<tag>.<component>.layers.csv (input of 09_analyze_layers.py).
 """
 from __future__ import annotations
 
@@ -34,7 +29,7 @@ gen = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gen)
 
 def onnx_total_size(path) -> int:
-    """Size of model.onnx + external data (.data). (Computed here so that the Pi does not need the onnx package.)"""
+    """Bytes of model.onnx plus its .data file (local copy: the Pi has no onnx package)."""
     path = Path(path)
     data = path.with_name(path.name + ".data")
     return path.stat().st_size + (data.stat().st_size if data.exists() else 0)
@@ -53,12 +48,12 @@ def main() -> None:
     p.add_argument("--guidance", type=float)
     p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"])
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--runs", type=int, default=3, help="number of measured runs")
-    p.add_argument("--warmup", type=int, default=1, help="number of warmup runs, not measured")
-    p.add_argument("--cooldown", type=float, default=0.0, help="wait between runs (s), to keep heat from building up")
-    p.add_argument("--tag", required=True, help="name of this configuration (e.g. fp32, int8-mixed-taesd)")
+    p.add_argument("--runs", type=int, default=3, help="measured runs")
+    p.add_argument("--warmup", type=int, default=1, help="unmeasured warmup runs")
+    p.add_argument("--cooldown", type=float, default=0.0, help="pause between runs (s) to limit heating")
+    p.add_argument("--tag", required=True, help="configuration name (e.g. fp32, int8-mixed-taesd)")
     p.add_argument("--out", default="results")
-    p.add_argument("--profile", action="store_true", help="after measuring, run once more and save per-layer times")
+    p.add_argument("--profile", action="store_true", help="one extra profiled run; saves per-layer times")
     p.add_argument("--save-image", action="store_true")
     args = p.parse_args()
 
@@ -68,7 +63,7 @@ def main() -> None:
     pipe = gen.build_pipeline(args)
 
     load = {}
-    if not args.low_mem:  # low-mem mode loads and releases the sessions during generation, so do not preload them here
+    if not args.low_mem:  # low-mem loads/releases sessions during generation; don't preload
         for name in ("text_encoder", "unet", "vae_decoder"):
             before = rss_mb()
             pipe.session(name)
@@ -109,7 +104,7 @@ def main() -> None:
     med = statistics.median
     steps_all = [s for r in meas for s in r["unet_steps"]]
     temps = [r["temp_c"] for r in runs if r["temp_c"] is not None]
-    lazy_load = {k: round(v, 3) for k, v in runs[0]["load"].items()}  # with low-mem: load times of the first run
+    lazy_load = {k: round(v, 3) for k, v in runs[0]["load"].items()}  # low-mem: load times from the first run
     summary = {
         "step_median_s": med(steps_all), "step_min_s": min(steps_all), "step_max_s": max(steps_all),
         "unet_total_s": med(r["unet_total"] for r in meas), "text_s": med(r["text_encode"] for r in meas),

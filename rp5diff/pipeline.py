@@ -1,24 +1,16 @@
-"""Text-to-image pipeline on ONNX Runtime.
+"""Text-to-image pipeline on ONNX Runtime (numpy, onnxruntime, tokenizers; pillow to save images; no torch).
 
-Dependencies: numpy, onnxruntime, tokenizers (+ pillow to save images). No torch/diffusers/transformers.
+Model dir (from 01_export_onnx.py): meta.json, tokenizer/tokenizer.json, text_encoder/, unet/, vae_decoder/
+and optional taesd_decoder/, each holding model.onnx (quantized UNets: unet/model.<tag>.onnx).
 
-Model directory layout (created by 01_export_onnx.py):
-    <model_dir>/meta.json
-    <model_dir>/tokenizer/tokenizer.json
-    <model_dir>/text_encoder/model.onnx
-    <model_dir>/unet/model.onnx              (+ model.<tag>.onnx : quantized versions)
-    <model_dir>/vae_decoder/model.onnx
-    <model_dir>/taesd_decoder/model.onnx     (optional)
-
-ONNX input/output conventions
-    text_encoder : input_ids[1,77] int64                      → last_hidden_state[1,77,D]
+ONNX I/O contract:
+    text_encoder : input_ids[1,77] int64 -> last_hidden_state[1,77,D]
     unet         : sample[1,4,h,w], timestep[1] int64, encoder_hidden_states[1,77,D] (, timestep_cond[1,C])
-                   → out_sample[1,4,h,w]
-    vae_decoder  : latent_sample[1,4,h,w] (the UNet latent as is; the scaling is inside the graph)
-                   → sample[1,3,8h,8w]  (values in [-1, 1])
-    controlnet   : (optional, 11_export_controlnet.py) sample, timestep, encoder_hidden_states, control[1,3,8h,8w] (in [0, 1])
-                   → down_res_0 .. down_res_{N-1}, mid_res
-    unet_ctrl    : (optional) the unet inputs + down_res_*, mid_res → out_sample
+                   -> out_sample[1,4,h,w]
+    vae_decoder  : latent_sample[1,4,h,w] (raw UNet latent; scaling is inside the graph) -> sample[1,3,8h,8w] in [-1, 1]
+    controlnet   : (optional, 11_export_controlnet.py) sample, timestep, encoder_hidden_states,
+                   control[1,3,8h,8w] in [0, 1] -> down_res_0 .. down_res_{N-1}, mid_res
+    unet_ctrl    : (optional) unet inputs + down_res_*, mid_res -> out_sample
 """
 from __future__ import annotations
 
@@ -60,14 +52,13 @@ def make_session(
     so = ort.SessionOptions()
     so.graph_optimization_level = _OPT_LEVELS[opt_level]
     if threads:
-        so.intra_op_num_threads = int(threads)  # RP5: 4 (number of physical cores)
+        so.intra_op_num_threads = int(threads)  # RP5: 4 physical cores
     so.inter_op_num_threads = 1
     so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     so.enable_cpu_mem_arena = arena  # False lowers RSS but can be slightly slower
     so.log_severity_level = 3
-    # Let QDQ models with int8 activations be fused into integer kernels (QLinearConv etc.) too.
-    # ARM builds allow this by default and x86 builds do not; setting it explicitly
-    # gives the same graph on the PC and on the Pi.
+    # Fuse int8-activation QDQ into integer kernels (QLinearConv etc.). On by default on ARM, off on x86;
+    # setting it keeps the PC and Pi graphs identical.
     so.add_session_config_entry("session.qdqisint8allowed", "1")
     if profile_prefix is not None:
         so.enable_profiling = True
@@ -115,7 +106,7 @@ def _ramp(n: int, overlap: int) -> np.ndarray:
 @dataclass
 class GenOutput:
     image: np.ndarray | None  # (H, W, 3) uint8
-    latents: np.ndarray  # (1, 4, h, w) float32, the values just before the decoder
+    latents: np.ndarray  # (1, 4, h, w) float32, decoder input
     timings: dict = field(default_factory=dict)
 
     def pil(self):
@@ -125,15 +116,11 @@ class GenOutput:
 
 
 class OnnxTxt2Img:
-    """Generates images with three ONNX models (text_encoder / unet / vae_decoder).
+    """Text-to-image with ONNX text_encoder / unet / vae_decoder (+ optional controlnet / unet_ctrl).
 
-    Args:
-        model_dir: output directory of 01_export_onnx.py
-        unet / text_encoder / vae_decoder: ONNX paths to use. A path relative to model_dir,
-            an absolute path, or a components key of meta.json (e.g. "taesd_decoder").
-        threads: number of intra-op threads (None = ORT default = number of physical cores)
-        low_mem: if True, release each session when its stage ends (lower peak memory,
-            but more load time when generating repeatedly)
+    Model args: a path relative to model_dir, an absolute path, or a meta.json components key (e.g. "taesd_decoder").
+    threads: intra-op threads (None = ORT default).
+    low_mem: release each session after its stage (lower peak memory, more load time on repeated runs).
     """
 
     def __init__(
@@ -160,9 +147,8 @@ class OnnxTxt2Img:
             "unet": self._resolve(unet, "unet"),
             "vae_decoder": self._resolve(vae_decoder, "vae_decoder"),
         }
-        # ControlNet (photo → outlines → picture). A path given explicitly must exist;
-        # the default files in meta.json (FP32) are used only if present (only the INT8
-        # files are copied to the Pi, so txt2img must work without them)
+        # ControlNet: an explicit path must exist; the meta.json (FP32) defaults are used only if present
+        # (only INT8 files are copied to the Pi, and txt2img must work without them).
         for key, value in (("controlnet", controlnet), ("unet_ctrl", unet_ctrl)):
             if value:
                 self.paths[key] = self._resolve(value, key)
@@ -178,12 +164,11 @@ class OnnxTxt2Img:
         self.tokenizer = load_tokenizer(self.model_dir, self.meta)
         self._sessions: dict[str, ort.InferenceSession] = {}
         self.load_times: dict[str, float] = {}
-        self._load_events: list[tuple[str, float]] = []  # (name, load time), appended whenever a session is created
+        self._load_events: list[tuple[str, float]] = []  # (name, seconds) per session creation
         self.profile_files: dict[str, str] = {}
         self.on_unet_input: Callable[[dict], None] | None = None  # hook for collecting calibration data
         self.on_controlnet_input: Callable[[dict], None] | None = None
 
-    # ------------------------------------------------------------------ sessions
     def _resolve(self, value: str | None, key: str) -> Path:
         comps = self.meta["components"]
         value = value or comps[key]
@@ -220,7 +205,6 @@ class OnnxTxt2Img:
             del sess
         gc.collect()
 
-    # ------------------------------------------------------------------ components
     def encode_prompt(self, prompt: str) -> np.ndarray:
         sess = self.session("text_encoder")
         inp = sess.get_inputs()[0]
@@ -228,7 +212,7 @@ class OnnxTxt2Img:
         return sess.run(None, {inp.name: ids})[0].astype(np.float32)
 
     def latent_shape(self, name: str | None = "unet") -> tuple[int, int, int, int]:
-        """With name=None, use the size in meta.json without creating a session."""
+        """(1, C, h, w) of the latent; name=None reads meta.json instead of opening a session."""
         f = int(self.meta["vae_scale_factor"])
         if name is None:
             return (1, int(self.meta["latent_channels"]), int(self.meta["height"]) // f, int(self.meta["width"]) // f)
@@ -240,7 +224,7 @@ class OnnxTxt2Img:
 
     def unet_forward(self, x: np.ndarray, t: int, emb: np.ndarray, w_emb: np.ndarray | None = None,
                      extra: dict | None = None, name: str = "unet") -> np.ndarray:
-        """extra: additional inputs (ControlNet residuals down_res_*, mid_res). name: "unet" or "unet_ctrl"."""
+        """One UNet call. extra: ControlNet residuals (down_res_*, mid_res); name: "unet" or "unet_ctrl"."""
         sess = self.session(name)
         feed = {}
         for inp in sess.get_inputs():
@@ -265,7 +249,7 @@ class OnnxTxt2Img:
 
     @staticmethod
     def prepare_control(control: np.ndarray) -> np.ndarray:
-        """(H, W) or (H, W, 3) uint8 → (1, 3, H, W) float32 in [0, 1]. A (1, 3, H, W) float input is returned as is."""
+        """(H, W) or (H, W, 3) uint8 -> (1, 3, H, W) float32 in [0, 1]; a 4-D input is only cast to float32."""
         c = np.asarray(control)
         if c.ndim == 4:
             return np.ascontiguousarray(c, dtype=np.float32)
@@ -274,7 +258,7 @@ class OnnxTxt2Img:
         return np.ascontiguousarray(c.transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
 
     def controlnet_forward(self, x: np.ndarray, t: int, emb: np.ndarray, control: np.ndarray, scale: float = 1.0) -> dict:
-        """Returns the ControlNet residuals as {output name: array * scale}."""
+        """ControlNet residuals as {output name: array * scale}."""
         sess = self.session("controlnet")
         feed = {}
         for inp in sess.get_inputs():
@@ -298,7 +282,7 @@ class OnnxTxt2Img:
         return {o.name: (v * np.float32(scale)).astype(np.float32) for o, v in zip(sess.get_outputs(), outs)}
 
     def decode(self, latents: np.ndarray) -> np.ndarray:
-        """latent → (H, W, 3) uint8. Decodes in tiles if the decoder input is smaller than the latent."""
+        """Latent -> (H, W, 3) uint8; decodes in tiles if the decoder input is smaller than the latent."""
         sess = self.session("vae_decoder")
         inp = sess.get_inputs()[0]
         th, tw = inp.shape[2], inp.shape[3]
@@ -327,7 +311,6 @@ class OnnxTxt2Img:
                 wsum[:, y * f : (y + th) * f, x * f : (x + tw) * f] += weight
         return out / wsum
 
-    # ------------------------------------------------------------------ generation
     def __call__(
         self,
         prompt: str,
@@ -343,16 +326,14 @@ class OnnxTxt2Img:
         control: np.ndarray | None = None,
         control_scale: float | None = None,
     ) -> GenOutput:
-        """Generates one image.
+        """Generate one image.
 
-        control: ControlNet condition image (white lines on black). (H, W) uint8 or (1, 3, H, W) float in [0, 1].
-            If given, the image is generated with controlnet + unet_ctrl (it follows the outlines of the photo).
-        control_scale: factor applied to the ControlNet residuals (default: controlnet.default_scale in meta.json, else 0.8).
-
-        latents: initial noise (standard normal, UNet latent shape). If None, it is made from the seed.
-        prompt_embeds: to pass the text encoder output directly (prompt interpolation etc.).
-        The same seed always gives the same noise at every step as well (needed for FP32 vs INT8
-        comparisons and for video interpolation).
+        latents: initial noise (standard normal, UNet latent shape); drawn from seed if None. A seed always gives
+            the same initial and per-step noise (FP32 vs INT8 comparisons and video interpolation rely on it).
+        prompt_embeds: text encoder output to use directly (e.g. prompt interpolation).
+        control: ControlNet image, white lines on black, (H, W) uint8 or (1, 3, H, W) float in [0, 1];
+            switches generation to controlnet + unet_ctrl.
+        control_scale: ControlNet residual scale (default: meta.json controlnet.default_scale, else 0.8).
         """
         d = self.meta["defaults"]
         steps = int(steps or d["steps"])
@@ -390,9 +371,7 @@ class OnnxTxt2Img:
         cond = np.ascontiguousarray(cond, dtype=np.float32)
         marks["text_end"] = time.perf_counter()
 
-        # 2) denoising loop
-        # With low_mem + control, the ControlNet is loaded and released first, then the UNet is loaded
-        # (the two are never loaded at the same time)
+        # 2) denoising loop; low_mem + control loads ControlNet and UNet in turn, never both at once
         swap = control is not None and self.low_mem
         self.session("controlnet" if control is not None else unet_name)
         if control is not None and not swap:
@@ -422,7 +401,7 @@ class OnnxTxt2Img:
             if control is not None:
                 extra = self.controlnet_forward(xin, int(t), cond, control, control_scale)
                 cn_times.append(time.perf_counter() - t0)
-                if swap:  # time spent swapping models is taken out of the step time (it is reported as load time)
+                if swap:  # swap time is reported as load time, not step time
                     t_swap = time.perf_counter()
                     self.release("controlnet")
                     self.session(unet_name)
@@ -441,7 +420,7 @@ class OnnxTxt2Img:
         timings["unet_steps"] = step_times
         timings["unet_total"] = float(sum(step_times))
         timings["unet_evals_per_step"] = 2 if use_cfg else 1
-        timings["controlnet_total"] = float(sum(cn_times))  # the ControlNet share of the time in unet_total
+        timings["controlnet_total"] = float(sum(cn_times))  # already included in unet_total
         if self.low_mem:
             self.release(unet_name)
             if control is not None:
@@ -458,12 +437,12 @@ class OnnxTxt2Img:
             if self.low_mem:
                 self.release("vae_decoder")
 
-        # report only the load times of sessions created in this call
+        # load times of sessions created during this call only
         timings["load"] = {}
-        for k, v in self._load_events[ev0:]:  # only sessions created during this call (not ones created earlier and released)
+        for k, v in self._load_events[ev0:]:
             timings["load"][k] = timings["load"].get(k, 0.0) + v
         marks["end"] = time.perf_counter()
-        timings["marks"] = marks  # absolute times, used for the memory peak of each stage
+        timings["marks"] = marks  # absolute perf_counter times, for per-stage memory peaks
         timings["total"] = marks["end"] - t_all
         timings["total_wo_load"] = timings["text_encode"] + timings["unet_total"] + timings.get("vae_decode", 0.0)
         timings["config"] = {"steps": steps, "guidance_scale": guidance, "sampler": sampler_name, "seed": int(seed),

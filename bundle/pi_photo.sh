@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
-# [RP5, 2GB] Photo -> image. The photo gives the outlines, the prompt gives the content and the style.
-# INT8 ControlNet + INT8 UNet. All messages are in English.
-#
-#   bash bundle/pi_photo.sh photos/me.jpg "a man sitting at a desk"            # style: ghibli (default)
-#   bash bundle/pi_photo.sh photos/me.jpg "a man sitting at a desk" watercolor
+# [RP5, 2GB] Photo -> image: outlines from the photo, content and style from the prompt (INT8 ControlNet + INT8 UNet).
+#   bash bundle/pi_photo.sh photos/me.jpg "a man sitting at a desk" watercolor     # 3rd argument: style (default ghibli)
 #   SEED=2 SCALE=0.6 bash bundle/pi_photo.sh photos/me.jpg "a man sitting at a desk"
-#
-# - Describe what is in the photo. The colours come from the prompt, not from the photo.
-# - SCALE (0.3 to 1.0, default 0.8): how strongly the outlines are followed.
-# - DENSITY (default 0.03): lower it (0.02) when a busy photo gives a messy result.
-# Styles: none ghibli anime manga cartoon 3d watercolor oil sketch pixel photo cyberpunk
+# Describe what is in the photo; the colours come from the prompt, not the photo.
+# SCALE (0.3-1.0, default 0.8): how closely the outlines are followed.
+# DENSITY (default 0.03): lower it (0.02) if a busy photo gives a messy result.
 set -o pipefail
 cd "$(dirname "$0")/.."
 if [ -z "$2" ]; then

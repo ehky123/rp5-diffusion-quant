@@ -1,4 +1,4 @@
-"""ONNX Runtime profile (JSON) → time totals per node / op type."""
+"""ONNX Runtime profile JSON -> kernel time per node and per op type."""
 from __future__ import annotations
 
 import csv
@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def runtime_scope(node_name: str) -> str:
-    """Node name in the runtime graph → module path. Removes prefixes such as 'fused ' that ORT adds."""
+    """Runtime node name -> module path (strips ORT's 'fused ' prefix)."""
     name = node_name
     for prefix in ("fused ", "Fused "):
         if name.startswith(prefix):

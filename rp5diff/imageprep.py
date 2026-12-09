@@ -1,6 +1,4 @@
-"""Photo -> control image (edge sketch) for the ControlNet pipeline.
-
-Dependencies: numpy, pillow only (runs on the Raspberry Pi without OpenCV / torch).
+"""Photo -> ControlNet control image (edge sketch); numpy + pillow only, no OpenCV / torch.
 
     img  = load_square("photo.jpg", 512)          # EXIF-rotated, centre-cropped, resized
     edge = edge_map(img)                          # (H, W) uint8, white lines on black
@@ -14,7 +12,7 @@ from PIL import Image, ImageFilter, ImageOps
 
 
 def load_square(path: str | Path, size: int = 512) -> Image.Image:
-    """Open a photo, apply the EXIF rotation (phone photos), centre-crop to a square and resize."""
+    """Open a photo, apply its EXIF rotation, centre-crop to a square and resize."""
     im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
     w, h = im.size
     s = min(w, h)
@@ -48,15 +46,13 @@ def _hysteresis(nms: np.ndarray, low: float, high: float) -> np.ndarray:
 
 def edge_map(img: Image.Image, blur: float = 2.0, low: float = 0.10, high: float = 0.25, thick: int = 3,
              density: float | None = 0.03) -> np.ndarray:
-    """Canny-style edge detector.
+    """Canny-style edges: (H, W) uint8, 255 on edges, 0 elsewhere.
 
-    blur : Gaussian blur radius (pixels) before the gradient; larger = fewer fine-texture edges
-    low, high : hysteresis thresholds as a fraction of the 99.5th-percentile gradient magnitude
-    thick : line width in pixels (odd number); the sketch ControlNet was trained on thick strokes
-    density : upper limit for the share of edge pixels (before thickening). When a busy photo gives
-        more, both thresholds are raised until it fits; a sketch with too many lines confuses the model.
-        None disables the limit.
-    Returns (H, W) uint8 with 255 on edges and 0 elsewhere.
+    blur: Gaussian radius (px) before the gradient; larger drops fine-texture edges.
+    low, high: hysteresis thresholds as fractions of the 99.5th-percentile gradient magnitude.
+    thick: line width in px (rounded up to odd); the sketch ControlNet was trained on thick strokes.
+    density: max share of edge pixels before thickening; thresholds are raised until it fits, since too
+        many lines confuse the model. None disables it.
     """
     g = np.asarray(img.convert("L").filter(ImageFilter.GaussianBlur(blur)), dtype=np.float32)
     # Sobel
@@ -66,7 +62,7 @@ def edge_map(img: Image.Image, blur: float = 2.0, low: float = 0.10, high: float
     ref = float(np.percentile(mag, 99.5)) + 1e-6
     mag = mag / ref
 
-    # non-maximum suppression along the gradient direction (4 sectors)
+    # non-maximum suppression along the gradient (4 direction sectors)
     ang = (np.rad2deg(np.arctan2(gy, gx)) + 180.0) % 180.0
     sector = (np.floor((ang + 22.5) / 45.0).astype(np.int32)) % 4  # 0: E-W, 1: NE-SW, 2: N-S, 3: NW-SE
     offs = {0: (0, 1), 1: (1, 1), 2: (1, 0), 3: (1, -1)}

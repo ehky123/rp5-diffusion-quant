@@ -1,21 +1,13 @@
 #!/usr/bin/env python3
-"""07_evaluate.py — [PC] quality before vs after quantization (generated with the same prompts and seeds)
+"""07_evaluate.py — [PC] Compare image quality of model variants on the same prompts and seeds.
 
-    python 07_evaluate.py --model-dir models/tiny-sd-lcm --prompts prompts/eval.txt --seeds 2 \
-        --variants fp32=unet/model.onnx int8-mixed=unet/model.int8-mixed.onnx int8-full=unet/model.int8-full.onnx \
-                   int8-taesd=unet/model.int8-mixed.onnx@taesd_decoder \
-        --clip --out eval/tiny-sd-lcm
+    python 07_evaluate.py --model-dir models/tiny-sd-lcm --seeds 2 --clip --out eval/tiny-sd-lcm \
+        --variants fp32=unet/model.onnx int8=unet/model.int8-mixed.onnx int8-taesd=unet/model.int8-mixed.onnx@taesd_decoder
 
-  variant format: name=UNet_path[@VAE_decoder_path][#text_encoder_path]   (the first one is the reference)
-    e.g. te-int8=unet/model.onnx#text_encoder/model.dyn-int8.onnx
-  Metrics
-    PSNR      : pixel difference from the reference variant's image (same seed → same noise, so a 1:1 comparison holds)
-    --clip    : CLIP score (prompt-image agreement). Needs transformers + torch; the model is downloaded automatically
-    --fid     : FID (against the reference variant's images or --real-dir). Needs torchmetrics[image].
-                With fewer than a few hundred images the value is unstable; use it for reference only.
-  It also saves grid.png with the variants side by side (a figure for the report).
-
-  Note: the PSNR/grid path and --clip have been run; --fid follows the standard API but has not been run yet.
+Variant: name=UNet[@VAE_decoder][#text_encoder]; the first one is the reference.
+Metrics: PSNR vs the reference (same seed = same noise), --clip CLIP score (needs torch + transformers),
+--fid FID (needs torchmetrics[image]; not run yet; unreliable below a few hundred images).
+Writes <out>/<variant>/NNNN_S.png, metrics.json and grid.png.
 """
 from __future__ import annotations
 
@@ -101,21 +93,21 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-dir", required=True)
     p.add_argument("--variants", nargs="+", required=True,
-                   help="name=UNet_path[@VAE_path][#text_encoder_path] ... (the first one is the reference)")
+                   help="name=UNet[@VAE][#text_encoder] ...; first is the reference")
     p.add_argument("--prompts", default=str(Path(__file__).resolve().parent / "prompts" / "eval.txt"))
     p.add_argument("--num-prompts", type=int, default=0)
-    p.add_argument("--seeds", type=int, default=1, help="number of seeds per prompt")
+    p.add_argument("--seeds", type=int, default=1, help="seeds per prompt")
     p.add_argument("--steps", type=int)
     p.add_argument("--guidance", type=float)
     p.add_argument("--sampler", choices=["lcm", "euler", "euler_a"])
-    p.add_argument("--text-encoder", help="text encoder to use when a variant does not give one after #")
-    p.add_argument("--vae-decoder", help="decoder to use when a variant does not give one after @")
+    p.add_argument("--text-encoder", help="default text encoder (variant without #)")
+    p.add_argument("--vae-decoder", help="default decoder (variant without @)")
     p.add_argument("--threads", type=int)
     p.add_argument("--out", default="eval")
     p.add_argument("--clip", action="store_true")
     p.add_argument("--clip-model", default="openai/clip-vit-base-patch16")
     p.add_argument("--fid", action="store_true")
-    p.add_argument("--real-dir", help="folder of real images for the FID reference (default: the images of the reference variant)")
+    p.add_argument("--real-dir", help="real images for FID (default: reference variant)")
     p.add_argument("--grid-rows", type=int, default=6)
     args = p.parse_args()
 
@@ -136,7 +128,7 @@ def main() -> None:
     names = [v[0] for v in variants]
     jobs = [(i, s) for i in range(len(prompts)) for s in range(args.seeds)]
 
-    # 1) generation (existing images are skipped → an interrupted run can be resumed)
+    # 1) generate; existing images are skipped, so an interrupted run resumes
     for name, unet, vae, te in variants:
         d = out_dir / name
         d.mkdir(parents=True, exist_ok=True)

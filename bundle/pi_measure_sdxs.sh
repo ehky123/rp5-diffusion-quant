@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# [RP5] runs the sdxs speed and memory measurements in order.
-#   bash bundle/pi_measure_sdxs.sh            # 1) speed  2) memory options
-#   bash bundle/pi_measure_sdxs.sh sweep      # 3) memory-limit experiment (needs sudo and the memory cgroup; see 10_mem_sweep.py)
-# Results: results/<tag>.json, results/summary.csv, results/<tag>.unet.layers.csv, results/<tag>.png
-# Before measuring: active cooler, the rated power supply (5V 5A), other programs closed. Discard any measurement whose throttled value is not 0x0.
+# [RP5] sdxs speed and memory benchmarks.
+#   bash bundle/pi_measure_sdxs.sh          # 1) speed  2) memory options
+#   bash bundle/pi_measure_sdxs.sh sweep    # 3) memory-limit sweep (sudo + memory cgroup; see 10_mem_sweep.py)
+# Results: results/<tag>.json, summary.csv, <tag>.unet.layers.csv, <tag>.png
+# Use an active cooler, a 5V 5A supply, no other programs; discard runs whose throttled value is not 0x0.
 set -e
 cd "$(dirname "$0")/.."
 M=models/sdxs
@@ -18,7 +18,7 @@ if [ "${1:-}" != "sweep" ]; then
   python 06_benchmark.py $COMMON --tag sdxs-int8-full-xup2sc --profile --save-image --unet unet/model.int8-full-xup2sc.onnx
   python 06_benchmark.py $COMMON --tag sdxs-int8-mixed-xup2sc-te8 --save-image --unet $INT8 \
       --text-encoder text_encoder/model.dyn-int8.onnx
-  # graph with the shortcut convs split per input part (tools/split_shortcut.py). No shortcut is left in FP32
+  # shortcut convs split per input part (tools/split_shortcut.py), so no shortcut stays FP32
   python 06_benchmark.py $COMMON --tag sdxs-int8-mixed-split --profile --save-image --unet unet/model.int8-mixed-split.onnx
   python 06_benchmark.py $COMMON --tag sdxs-int8-full-split --profile --save-image --unet unet/model.int8-full-split.onnx
 

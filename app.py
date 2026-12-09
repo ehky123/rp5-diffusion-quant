@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""app.py — [RP5] browser demo (Gradio).  Note: not run yet (gradio was not available where this was written).
+"""app.py — [RP5] Gradio browser demo (not run yet).
 
     pip install gradio
     python app.py --model-dir models/tiny-sd-lcm --unet unet/model.int8-mixed.onnx --vae-decoder taesd_decoder --threads 4
-    → then open http://<Pi IP>:7860 from another device on the same network
+    # then open http://<Pi IP>:7860 from a device on the same network
 """
 from __future__ import annotations
 

@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""tools/group_image_probe.py — [PC] shows what happens to the "image" when only one node group is quantized to INT8.
+"""tools/group_image_probe.py — [PC] Quantize one node group at a time to INT8 and compare the generated images.
 
-04_sensitivity.py measures only the SQNR of the UNet output. With a 1-step model (sdxs), a similar SQNR can mean either
-a clean picture or one covered in noise, so this tool makes real images for each group and compares them.
+With a 1-step model (sdxs) a similar output SQNR (04_sensitivity.py) can mean a clean or a noisy picture, hence real images.
 
     python tools/group_image_probe.py --model-dir models/sdxs --out eval/sdxs_probe \
         --groups res_all='resnets' res_conv1='resnets.*\\.conv1/' res_conv2='resnets.*\\.conv2/'
 
-  --groups name=regex ... : only the Conv/MatMul/Gemm nodes whose names (<module path>/<OpType>) match the regex go to INT8.
-Output: <out>/<name>/NNNN_S.png, <out>/metrics.json (in a format that tools/compare_sheet.py can make sheets from)
-Metrics: eps SQNR (UNet output), x0 SQNR (final latent of the 1-step Euler), PSNR against the FP32 image,
-         hf_ratio = high-frequency energy of the image (mean |Laplacian|) divided by that of the FP32 image. Above 1 means more noise.
+Each regex picks Conv/MatMul/Gemm nodes by name (<module path>/<OpType>).
+Writes <out>/<name>/NNNN_S.png and <out>/metrics.json (readable by tools/compare_sheet.py) with eps SQNR,
+x0 SQNR (1-step Euler only), PSNR vs FP32 and hf_ratio (mean |Laplacian| vs FP32; above 1 = noisier).
 """
 from __future__ import annotations
 
