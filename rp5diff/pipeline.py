@@ -178,6 +178,7 @@ class OnnxTxt2Img:
         self.tokenizer = load_tokenizer(self.model_dir, self.meta)
         self._sessions: dict[str, ort.InferenceSession] = {}
         self.load_times: dict[str, float] = {}
+        self._load_events: list[tuple[str, float]] = []  # (name, load time), appended whenever a session is created
         self.profile_files: dict[str, str] = {}
         self.on_unet_input: Callable[[dict], None] | None = None  # hook for collecting calibration data
         self.on_controlnet_input: Callable[[dict], None] | None = None
@@ -206,6 +207,7 @@ class OnnxTxt2Img:
                 self.paths[name], self.threads, self.opt_level, self.provider, self.arena, prefix
             )
             self.load_times[name] = time.perf_counter() - t0
+            self._load_events.append((name, self.load_times[name]))
         return self._sessions[name]
 
     def release(self, name: str | None = None) -> None:
@@ -367,7 +369,7 @@ class OnnxTxt2Img:
             if control_scale is None:
                 control_scale = float(self.meta.get("controlnet", {}).get("default_scale", 0.8))
         timings: dict = {}
-        loaded_before = set(self._sessions)
+        ev0 = len(self._load_events)
         t_all = time.perf_counter()
         marks = {"start": t_all}
 
@@ -457,7 +459,9 @@ class OnnxTxt2Img:
                 self.release("vae_decoder")
 
         # report only the load times of sessions created in this call
-        timings["load"] = {k: v for k, v in self.load_times.items() if k not in loaded_before}
+        timings["load"] = {}
+        for k, v in self._load_events[ev0:]:  # only sessions created during this call (not ones created earlier and released)
+            timings["load"][k] = timings["load"].get(k, 0.0) + v
         marks["end"] = time.perf_counter()
         timings["marks"] = marks  # absolute times, used for the memory peak of each stage
         timings["total"] = marks["end"] - t_all

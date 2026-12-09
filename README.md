@@ -24,13 +24,20 @@ Image quality, measured on an x86 server (CPU execution provider, 24 prompts × 
 | INT8, all layers | 29.56 (mosaic-like noise) |
 | INT8, all layers, skip-connection conv split | 33.60 |
 | INT8 mixed, skip-connection conv split | 33.94 |
+| INT4 weights (simulated by fake-quantizing the weights), INT8 activations, mixed, two skip-connection convs in FP32 | 32.06 (smeared texture) |
 | INT8 mixed, two skip-connection convs kept in FP32 (`int8-mixed-xup2sc`, used for the Pi timing) | 33.97 |
 
 - Why the plain INT8 UNet breaks: in the UNet up blocks, a 1×1 shortcut conv takes the concatenation of a deep feature and a skip feature whose value ranges differ widely (about ±50 against ±4 in `up_blocks.2`), and one 8-bit scale has to cover both. [`tools/split_shortcut.py`](tools/split_shortcut.py) splits that conv into two convs, one per input part. This is the same computation in FP32, and after quantization each part gets its own scale.
 - "Mixed" keeps the timestep-embedding path, `conv_in` / `conv_out` and the weight-free attention MatMuls in FP32 (see [Quantization options](#quantization-options)).
 - These scores come from the server. Pi and server INT8 images have the same layout but differ in detail, so the scores are a proxy for the Pi.
 
-Photo to image (INT8 ControlNet): ControlNet 747 MB → 215 MB, UNet with ControlNet inputs 1,265 MB → 352 MB. Pi time and memory for this mode have not been measured yet.
+Photo to image (INT8 ControlNet): ControlNet 747 MB → 215 MB, UNet with ControlNet inputs 1,265 MB → 352 MB.
+
+Video to image, frame by frame on the Pi (`12_video_style.py`: INT8 ControlNet + INT8 UNet kept loaded, `--no-arena`, 12 frames per run, three runs):
+- **About 7 s per frame** (medians 6.98, 7.12 and 7.20 s after the first frame), **peak memory 1.06–1.08 GB**.
+- The first frame takes 13.3–13.6 s, of which 7.1–7.4 s is model loading. Per frame: ControlNet 1.0–1.4 s, UNet with ControlNet 3.5–4.3 s, decoder 2.4–3.2 s.
+- Provisional: the chip reached 87–88 °C and frame times grew from about 6.0 s to 7.3 s as it heated up.
+- Not real time: 30 frames per second would need over 200 times the speed. Each frame is drawn separately, so details change from frame to frame, and busy outlines (for example several riders seen from horseback) turn into odd ribbon-like shapes. Scenes with simple outlines, such as mountain ridges, work best.
 
 ## Repository layout
 
@@ -47,9 +54,10 @@ Photo to image (INT8 ControlNet): ControlNet 747 MB → 215 MB, UNet with Contro
 | `09_analyze_layers.py` | PC, Pi | Measured per-layer time × MACs, weight and activation sizes → INT8 gain per layer kind, compute / memory term breakdown |
 | `10_mem_sweep.py` | Pi | Benchmark under different cgroup memory limits |
 | `11_export_controlnet.py` | PC | Exports the ControlNet and the UNet with residual inputs to ONNX (for `05_generate.py --photo`) |
+| `12_video_style.py` | Pi, PC | Converts a short video into a style frame by frame (outlines → ControlNet + UNet, same seed for every frame) and writes animated GIFs and a `run.json` with timings |
 | `app.py` | Pi | Gradio demo |
 | `rp5diff/` | – | NumPy samplers (LCM / Euler), ONNX Runtime pipeline, graph and quantization utilities, memory and temperature monitoring |
-| `bundle/` | Pi | Scripts for the 2 GB Pi: text → image (`pi_draw.sh`), photo → image (`pi_photo.sh`), photo upload from a phone (`pi_upload.py`), measurement runs (`pi_measure_*.sh`), images for the evaluation prompts (`pi_gallery.sh`), and the lists of files to copy to the Pi |
+| `bundle/` | Pi | Scripts for the 2 GB Pi: text → image (`pi_draw.sh`), photo → image (`pi_photo.sh`), video → animation (`pi_video.sh`), photo and video upload from a phone with a results page (`pi_upload.py`), measurement runs (`pi_measure_*.sh`), images for the evaluation prompts (`pi_gallery.sh`), and the lists of files to copy to the Pi |
 | `tools/` | PC | `split_shortcut.py` (skip-connection conv split), `group_image_probe.py` (quantize one node group and render images), `compare_sheet.py` (one-page comparison sheet from `07_evaluate.py` output) |
 | `tests/` | PC | Checks that the samplers and the pipeline match diffusers |
 | `prompts/` | – | Calibration and evaluation prompts |
@@ -154,7 +162,8 @@ bash tests/smoke_test.sh        # export → quantize → benchmark → evaluate
   - The final image of the ONNX pipeline matches the diffusers pipeline, including CFG, one-step turbo and the LCM w-embedding (`tests/test_pipeline_parity.py`).
   - Export (dynamo and legacy exporters), LoRA merging, calibration, static / dynamic / mixed / W4 quantization, sensitivity analysis, benchmark and profiling, per-layer analysis, evaluation (PSNR, grid), GIF generation and tiled decoding run end to end.
 - With real weights: SDXS-512, SD-Turbo and tiny-sd-lcm were exported to ONNX. The quantization study, the CLIP evaluation and the Pi runs above use SDXS-512.
-- Not tested yet: `app.py`, `10_mem_sweep.py`, FID, and models over 2 GB (the external-data path for the SD1.5 FP32 UNet).
+- Photo and video upload page: both paths (frames taken in the browser, or the video file itself) were checked in a headless browser. On the Pi, three phone videos (iPhone `.mov`) went through the file path, with frames extracted by ffmpeg.
+- Not tested yet: `app.py`, `10_mem_sweep.py`, FID, models over 2 GB (the external-data path for the SD1.5 FP32 UNet), and frame extraction in the iPhone browser (it failed and the page sent the file instead; the cause has not been looked into).
 
 ## Notes
 
@@ -175,7 +184,12 @@ bash bundle/pi_draw.sh "A ironman mark42 standing alone"            # text → i
 bash bundle/pi_draw.sh "a red fox in a snowy forest" ghibli         # 2nd argument: style
 python bundle/pi_upload.py                                          # receive a photo from a phone (same Wi-Fi, open the printed address)
 bash bundle/pi_photo.sh photos/phone_XXXX.jpg "a man sitting at a desk" ghibli   # photo → image
+bash bundle/pi_video.sh photos/video_XXXX.mov "snowy mountains seen from a cable car" watercolor   # video → animated GIF
 ```
 
 Photo to image uses a ControlNet (sketch). Only the outlines of the photo are used, so the layout is kept, while the content, color and style come from the prompt.
 Describe what is in the photo in the prompt. Plain img2img did not work with the one-step model.
+
+Video to image uses the same path for every frame of the first 3 seconds (4 frames per second). The upload page sends frames taken by the phone browser, or the video file itself when the browser cannot read it; a file needs ffmpeg on the Pi (`sudo apt install ffmpeg`). Results are in `out/video_<time>/` (`styled.gif`, `side_by_side.gif`, `run.json`, `log.txt`) and on the page `http://<pi address>:8000/results`. If the run is killed for lack of memory, use `LOWMEM=1 bash bundle/pi_video.sh ...` (slower).
+
+Styles (the last argument): none, ghibli, anime, manga, cartoon, 3d, watercolor, oil, sketch, pixel, photo, cyberpunk.

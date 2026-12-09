@@ -35,3 +35,5 @@ models/sdxs/controlnet/model.int8-mixed.onnx
 models/sdxs/controlnet/model.int8-mixed.json
 models/sdxs/unet_ctrl/model.int8-mixed-xup2sc.onnx
 models/sdxs/unet_ctrl/model.int8-mixed-xup2sc.json
+12_video_style.py
+bundle/pi_video.sh
