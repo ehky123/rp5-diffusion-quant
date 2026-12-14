@@ -6,11 +6,19 @@ Experiment plan: [PLAN.md](PLAN.md).
 
 ## Results
 
-Speed and memory are measured on the Pi only (aarch64, onnxruntime 1.32, 4 threads). They are provisional: the chip went above 80 °C.
+Speed and memory are measured on the Pi only (aarch64, onnxruntime 1.32, 4 threads, 2.4 GHz).
 
 - **FP32 does not fit**: killed for lack of memory (weights 1.76 GB, about 1.7 GB free).
-- **INT8 + FP32: 4.75 s per image, 707 MB peak** (UNet 2.27 s, decoder 2.40 s, text encoder 0.07 s; INT8 UNet `int8-mixed-xup2sc`, dynamic-INT8 text encoder, `--low-mem --no-arena`, median of 3 runs).
-- **Video, frame by frame: about 7 s per frame, 1.06–1.08 GB peak** (INT8 ControlNet + INT8 UNet kept loaded; three 12-frame runs, medians 6.98–7.20 s; the first frame adds about 7 s of model loading).
+- **2.88 s per image, 713 MB peak**: INT8 + FP32 UNet `int8-mixed-xup2sc` 2.23 s, INT8 decoder 0.59 s, dynamic-INT8 text encoder 0.07 s (`--low-mem --no-arena`, median of 3 runs, no throttling, up to 76 °C).
+- **Decoder precision**, same UNet and text encoder ([`bundle/pi_dec.sh`](bundle/pi_dec.sh)). FP16 does run as FP16 on the Pi (ONNX Runtime FP16 convolutions) but saves only 12 %; INT8 makes the decoder 3.9× faster at the same CLIP score (48 server images, FP32 text encoder):
+
+  | Decoder | Decoder time | Per image | CLIP |
+  |---|---|---|---|
+  | FP32 | 2.29 s | 4.60 s | 33.97 |
+  | FP16 ([`tools/to_fp16.py`](tools/to_fp16.py)) | 2.01 s | 4.41 s | 33.97 |
+  | **INT8 (default)** | **0.59 s** | **2.88 s** | 34.01 |
+
+- **Video, frame by frame: about 7 s per frame, 1.06–1.08 GB peak** (measured with the FP32 decoder; INT8 ControlNet + INT8 UNet kept loaded; three 12-frame runs, medians 6.98–7.20 s; the first frame adds about 7 s of model loading; provisional, up to 88 °C).
 
 Layer-wise precision of the UNet, quality on an x86 server (CPU provider, CLIP score over 24 prompts × 2 seeds, higher is better):
 
@@ -29,7 +37,7 @@ Layer-wise precision of the UNet, quality on an x86 server (CPU provider, CLIP s
 
 ## Demos on the Pi
 
-Scripts in `bundle/` print English only.
+Scripts in `bundle/` print English only and use the INT8 decoder (`DEC=vae_decoder/model.onnx` for FP32).
 
 ```bash
 bash bundle/pi_draw.sh "a girl having red curly hair"                       # text → image
@@ -75,7 +83,7 @@ Same photo, one style word each (server preview):
 | `app.py` | Pi | Gradio demo |
 | `rp5diff/` | – | NumPy samplers, ONNX Runtime pipeline, graph / quantization utilities, outline extraction, system monitor |
 | `bundle/` | Pi | Wrappers for the 2 GB Pi, upload page, measurement runs, file lists to copy |
-| `tools/`, `tests/`, `prompts/` | PC | Shortcut split and analysis helpers; parity tests vs diffusers; prompts |
+| `tools/`, `tests/`, `prompts/` | PC | Shortcut split, FP16 conversion and analysis helpers; parity tests vs diffusers; prompts |
 
 ## Setup
 
@@ -93,6 +101,7 @@ python 01_export_onnx.py --preset sdxs --out models/sdxs                 # --lis
 python 02_collect_calib.py --model-dir models/sdxs
 python 03_quantize.py --model-dir models/sdxs --exclude-regex '^up_blocks\.2\.resnets\.\d+\.conv_shortcut' --tag int8-mixed-xup2sc
 python 03_quantize.py --model-dir models/sdxs --component text_encoder --mode dynamic
+python 03_quantize.py --model-dir models/sdxs --component vae_decoder --preset full --tag int8-full
 python 07_evaluate.py --model-dir models/sdxs --seeds 2 --clip --out eval/sdxs \
     --variants fp32=unet/model.onnx int8=unet/model.int8-mixed-xup2sc.onnx
 # photo / video mode
@@ -105,7 +114,8 @@ python 03_quantize.py --model-dir models/sdxs --component controlnet --calib-dir
 # copy code + models to the Pi: bundle/sdxs_files.txt lists what is needed
 # Pi
 python 06_benchmark.py --model-dir models/sdxs --threads 4 --low-mem --no-arena \
-    --unet unet/model.int8-mixed-xup2sc.onnx --text-encoder text_encoder/model.dyn-int8.onnx --tag int8
+    --unet unet/model.int8-mixed-xup2sc.onnx --text-encoder text_encoder/model.dyn-int8.onnx \
+    --vae-decoder vae_decoder/model.int8-full.onnx --tag int8
 ```
 
 Other presets (`sd15`, `tiny-sd`, `bk-sdm-tiny`, `sd15-lcm`, `lcm-dreamshaper`, `tiny-sd-lcm`, `sd-turbo`, `sdxs-0.9`) follow the same steps; any SD1.x / SD2.x model works with `--repo`. Check each model's license.
