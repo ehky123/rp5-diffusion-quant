@@ -39,4 +39,4 @@ for r in csv.DictReader(open(path, encoding="utf-8")):
     print(f"{r['tag']:<12}{r['step_median_s']:>8}{r['text_s']:>8}{r['vae_s']:>8}{r['total_s']:>9}"
           f"{r['peak_rss_mb']:>9}{r['temp_max_c']:>7}{r['throttled']:>9}")
 EOF
-echo "send to the server:  scp -r $OUT ktk@monday.yonsei.ac.kr:"
+echo "send to the PC:  scp -r $OUT ktk@monday.yonsei.ac.kr:"

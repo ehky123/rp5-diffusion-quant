@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # [RP5, 2GB] Presentation gallery: INT8 images for several prompts of prompts/eval.txt.
-# Prompt numbers and seeds match the server eval (eval/sdxs_split/fp32/NNNN_S.png) for side-by-side comparison.
+# Prompt numbers and seeds match the PC eval (eval/sdxs_split/fp32/NNNN_S.png) for side-by-side comparison.
 # Waits until the chip cools to COOL_C before each image; a failed image is skipped.
 #   bash bundle/pi_gallery.sh 2>&1 | tee gallery_log.txt
 #   IDX="0 2 3 4" SEED=1 bash bundle/pi_gallery.sh     # other prompt numbers / seed

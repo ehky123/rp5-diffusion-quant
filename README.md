@@ -10,7 +10,7 @@ Speed and memory are measured on the Pi only (aarch64, onnxruntime 1.32, 4 threa
 
 - **FP32 does not fit**: killed for lack of memory (weights 1.76 GB, about 1.7 GB free).
 - **2.88 s per image, 713 MB peak**: INT8 + FP32 UNet `int8-mixed-xup2sc` 2.23 s, INT8 decoder 0.59 s, dynamic-INT8 text encoder 0.07 s (`--low-mem --no-arena`, median of 3 runs, no throttling, up to 76 °C).
-- **Decoder precision**, same UNet and text encoder ([`bundle/pi_dec.sh`](bundle/pi_dec.sh)). FP16 does run as FP16 on the Pi (ONNX Runtime FP16 convolutions) but saves only 12 %; INT8 makes the decoder 3.9× faster at the same CLIP score (48 server images, FP32 text encoder):
+- **Decoder precision**, same UNet and text encoder ([`bundle/pi_dec.sh`](bundle/pi_dec.sh)). FP16 does run as FP16 on the Pi (ONNX Runtime FP16 convolutions) but saves only 12 %; INT8 makes the decoder 3.9× faster at the same CLIP score (48 PC images, FP32 text encoder):
 
   | Decoder | Decoder time | Per image | CLIP |
   |---|---|---|---|
@@ -20,7 +20,7 @@ Speed and memory are measured on the Pi only (aarch64, onnxruntime 1.32, 4 threa
 
 - **Video, frame by frame: about 7 s per frame, 1.06–1.08 GB peak** (measured with the FP32 decoder; INT8 ControlNet + INT8 UNet kept loaded; three 12-frame runs, medians 6.98–7.20 s; the first frame adds about 7 s of model loading; provisional, up to 88 °C).
 
-Layer-wise precision of the UNet, quality on an x86 server (CPU provider, CLIP score over 24 prompts × 2 seeds, higher is better):
+Layer-wise precision of the UNet, quality on an x86 PC (CPU provider, CLIP score over 24 prompts × 2 seeds, higher is better):
 
 ![FP32, INT8 everywhere, INT4 + INT8 + FP32 and the adopted INT8 + FP32](docs/images/precision.jpg)
 
@@ -33,7 +33,7 @@ Layer-wise precision of the UNet, quality on an x86 server (CPU provider, CLIP s
 
 - INT8 everywhere breaks because a 1×1 shortcut conv in `up_blocks.2` takes a concatenation of features with very different ranges (about ±50 vs ±4) under one 8-bit scale. Keeping those two convs in FP32 (or splitting them, [`tools/split_shortcut.py`](tools/split_shortcut.py): CLIP 33.60 at 100 % INT8) fixes it.
 - FP32 is also kept for the timestep embedding, `conv_in` / `conv_out` and the weight-free attention MatMuls: 39 of 139 layers, 3.9 % of compute.
-- Pi and server INT8 images share the layout but differ in detail, so server scores are a proxy for the Pi.
+- Pi and PC INT8 images share the layout but differ in detail, so PC scores are a proxy for the Pi.
 
 ## Demos on the Pi
 
@@ -56,7 +56,7 @@ Styles (last argument): none, ghibli, anime, manga, cartoon, 3d, watercolor, oil
 
 ![Phone upload page, outlines and result](docs/images/photo_to_image_pi.jpg)
 
-Same photo, one style word each (server preview):
+Same photo, one style word each (PC preview):
 
 ![Input photo and six styles](docs/images/styles.jpg)
 
